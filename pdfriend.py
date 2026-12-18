@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pymupdf as fitz
-from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPointF, QRectF, QSize, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -68,6 +68,17 @@ PAGE_GAP = 40.0
 HANDLE_SIZE = 18.0
 SELECT_PEN_WIDTH = 2.5
 MAX_UNDO = 40
+
+
+def default_desktop_dir() -> str:
+    """Return the user's Desktop directory, falling back to Home."""
+    desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+    if desktop and Path(desktop).is_dir():
+        return desktop
+    home_desktop = Path.home() / "Desktop"
+    if home_desktop.is_dir():
+        return str(home_desktop)
+    return str(Path.home())
 
 
 def default_sign_path() -> str:
@@ -1383,13 +1394,12 @@ class PDFriendWindow(QMainWindow):
         self._update_ui_state()
 
     def _prompt_open_pdf(self) -> None:
-        start_dir = str(self.pdf_path.parent) if self.pdf_path else str(Path.home())
+        start_dir = str(self.pdf_path.parent) if self.pdf_path else default_desktop_dir()
         path, _ = QFileDialog.getOpenFileName(
             self,
             "選擇 PDF",
             start_dir,
             "PDF Files (*.pdf)",
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if path:
             self.open_pdf(Path(path))
@@ -1397,13 +1407,12 @@ class PDFriendWindow(QMainWindow):
     def _prompt_insert_pdf(self) -> None:
         if not self.page_states:
             return
-        start_dir = str(self.pdf_path.parent) if self.pdf_path else str(Path.home())
+        start_dir = str(self.pdf_path.parent) if self.pdf_path else default_desktop_dir()
         path, _ = QFileDialog.getOpenFileName(
             self,
             "插入 PDF 頁面",
             start_dir,
             "PDF Files (*.pdf)",
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if path:
             self._append_pdf(Path(path), insert_after=self.current_page_idx)
@@ -1415,13 +1424,12 @@ class PDFriendWindow(QMainWindow):
         elif sync_pics.is_dir():
             start_dir = str(sync_pics)
         else:
-            start_dir = str(Path.home())
+            start_dir = default_desktop_dir()
         path, _ = QFileDialog.getOpenFileName(
             self,
             "選擇簽名圖片",
             start_dir,
             "Images (*.png *.jpg *.jpeg *.webp)",
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if path:
             pix = QPixmap(path)
@@ -2576,7 +2584,6 @@ class PDFriendWindow(QMainWindow):
             "儲存壓平 PDF",
             str(default_out),
             "PDF Files (*.pdf)",
-            options=QFileDialog.Option.DontUseNativeDialog,
         )
         if not out_path_str:
             return
