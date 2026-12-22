@@ -5,17 +5,38 @@ from __future__ import annotations
 
 import copy
 import datetime
+import json
 import math
 import os
+import re
+import subprocess
 import sys
+import tempfile
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pymupdf as fitz
-from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPointF, QRectF, QSize, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QBuffer,
+    QEvent,
+    QIODevice,
+    QPointF,
+    QRectF,
+    QSettings,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QDesktopServices,
     QFont,
     QFontMetrics,
     QIcon,
@@ -25,6 +46,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QPolygonF,
     QShortcut,
 )
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
@@ -52,13 +74,20 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QStatusBar,
     QToolBar,
     QVBoxLayout,
     QWidget,
 )
+
+APP_VERSION = "0.1.1"
+GITHUB_REPO = "innofadee/PDFriend"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 
 RENDER_DPI = 216.0
 RENDER_SCALE = RENDER_DPI / 72.0
@@ -90,6 +119,454 @@ def default_sign_path() -> str:
     if candidate.is_file():
         return str(candidate)
     return ""
+
+
+def _parse_version(tag: str) -> tuple[int, ...]:
+    """Parse a release tag like 'v0.1.2' into a comparable tuple of ints."""
+    nums = [int(n) for n in re.findall(r"\d+", tag or "")]
+    return tuple(nums) if nums else (0,)
+
+
+def _is_newer_version(latest_tag: str, current: str) -> bool:
+    """Return True if latest_tag represents a strictly newer version than current."""
+    a = list(_parse_version(latest_tag))
+    b = list(_parse_version(current))
+    length = max(len(a), len(b))
+    a.extend([0] * (length - len(a)))
+    b.extend([0] * (length - len(b)))
+    return tuple(a) > tuple(b)
+
+
+def make_color_swatch_icon(rgb: tuple[float, float, float], border_color: QColor, size: int = 14) -> QIcon:
+    """Create a crisp rounded color swatch icon for the color selector."""
+    dpr = 2
+    pm = QPixmap(size * dpr, size * dpr)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    r, g, b = (int(c * 255) for c in rgb)
+    p.setPen(QPen(border_color, 1.2))
+    p.setBrush(QColor(r, g, b))
+    p.drawRoundedRect(QRectF(1.5, 1.5, size - 3.0, size - 3.0), 3.0, 3.0)
+    p.end()
+    return QIcon(pm)
+
+
+def make_app_icon() -> QIcon:
+    """Generate a crisp multi-size PDFriend application & window icon via QPainter."""
+    icon = QIcon()
+    for size in (16, 32, 48, 64, 128):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.scale(size / 64.0, size / 64.0)
+
+        # Rounded blue background badge
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#2563EB"))
+        p.drawRoundedRect(QRectF(4, 4, 56, 56), 14, 14)
+
+        # White folded document sheet
+        doc = QPainterPath()
+        doc.moveTo(18, 12)
+        doc.lineTo(39, 12)
+        doc.lineTo(48, 21)
+        doc.lineTo(48, 50)
+        doc.arcTo(QRectF(44, 46, 4, 4), 0, -90)
+        doc.lineTo(20, 50)
+        doc.arcTo(QRectF(16, 46, 4, 4), 270, -90)
+        doc.lineTo(16, 14)
+        doc.arcTo(QRectF(16, 12, 4, 4), 180, -90)
+        doc.closeSubpath()
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawPath(doc)
+
+        # Folded corner
+        fold = QPainterPath()
+        fold.moveTo(39, 12)
+        fold.lineTo(39, 21)
+        fold.lineTo(48, 21)
+        fold.closeSubpath()
+        p.setBrush(QColor("#BFDBFE"))
+        p.drawPath(fold)
+
+        # Subtle text lines
+        p.setPen(QPen(QColor("#93C5FD"), 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(23, 27), QPointF(38, 27))
+        p.drawLine(QPointF(23, 33), QPointF(41, 33))
+
+        # Blue signature flourish
+        sig = QPainterPath()
+        sig.moveTo(23, 43)
+        sig.cubicTo(26, 36, 30, 36, 30, 42)
+        sig.cubicTo(30, 45, 34, 39, 36, 41.5)
+        sig.cubicTo(37.5, 43, 39, 42.5, 42, 42)
+        p.setPen(QPen(QColor("#1D4ED8"), 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(sig)
+
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+def make_icon(name: str, color: QColor | str, size: int = 18) -> QIcon:
+    """Draw a crisp 24x24-viewbox vector icon using QPainter (no external assets needed)."""
+    dpr = 2
+    pm = QPixmap(size * dpr, size * dpr)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    c = QColor(color)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    scale = size / 24.0
+    p.scale(scale, scale)
+
+    pen = QPen(c, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if name == "open":
+        path = QPainterPath()
+        path.moveTo(3, 7)
+        path.lineTo(3, 18)
+        path.arcTo(QRectF(3, 16, 4, 4), 180, 90)
+        path.lineTo(19, 20)
+        path.arcTo(QRectF(17, 16, 4, 4), 270, 90)
+        path.lineTo(21, 9)
+        path.arcTo(QRectF(17, 7, 4, 4), 0, 90)
+        path.lineTo(11.5, 7)
+        path.lineTo(9.5, 4.5)
+        path.lineTo(5, 4.5)
+        path.arcTo(QRectF(3, 4.5, 4, 4), 90, 90)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif name == "signature_file":
+        p.drawRoundedRect(QRectF(3, 4, 18, 16), 2.5, 2.5)
+        p.drawEllipse(QPointF(8.5, 9.5), 1.8, 1.8)
+        path = QPainterPath()
+        path.moveTo(5.5, 17)
+        path.lineTo(10, 12.5)
+        path.lineTo(13, 15.5)
+        path.lineTo(16, 12)
+        path.lineTo(19, 17)
+        p.drawPath(path)
+
+    elif name == "pages":
+        p.drawRoundedRect(QRectF(3, 4, 18, 16), 2.0, 2.0)
+        p.drawLine(QPointF(9, 4), QPointF(9, 20))
+        p.drawLine(QPointF(5.5, 8.5), QPointF(7, 8.5))
+        p.drawLine(QPointF(5.5, 12), QPointF(7, 12))
+        p.drawLine(QPointF(5.5, 15.5), QPointF(7, 15.5))
+
+    elif name == "prev":
+        p.drawPolyline(QPolygonF([QPointF(15, 6), QPointF(9, 12), QPointF(15, 18)]))
+
+    elif name == "next":
+        p.drawPolyline(QPolygonF([QPointF(9, 6), QPointF(15, 12), QPointF(9, 18)]))
+
+    elif name == "zoom_out":
+        p.drawEllipse(QPointF(10.5, 10.5), 6.5, 6.5)
+        p.drawLine(QPointF(15.5, 15.5), QPointF(20.5, 20.5))
+        p.drawLine(QPointF(7.8, 10.5), QPointF(13.2, 10.5))
+
+    elif name == "zoom_in":
+        p.drawEllipse(QPointF(10.5, 10.5), 6.5, 6.5)
+        p.drawLine(QPointF(15.5, 15.5), QPointF(20.5, 20.5))
+        p.drawLine(QPointF(7.8, 10.5), QPointF(13.2, 10.5))
+        p.drawLine(QPointF(10.5, 7.8), QPointF(10.5, 13.2))
+
+    elif name == "fit_width":
+        p.drawLine(QPointF(3.5, 6), QPointF(3.5, 18))
+        p.drawLine(QPointF(20.5, 6), QPointF(20.5, 18))
+        p.drawLine(QPointF(7, 12), QPointF(17, 12))
+        p.drawPolyline(QPolygonF([QPointF(9.5, 9.5), QPointF(7, 12), QPointF(9.5, 14.5)]))
+        p.drawPolyline(QPolygonF([QPointF(14.5, 9.5), QPointF(17, 12), QPointF(14.5, 14.5)]))
+
+    elif name == "fit_page":
+        p.drawPolyline(QPolygonF([QPointF(4, 9), QPointF(4, 4), QPointF(9, 4)]))
+        p.drawPolyline(QPolygonF([QPointF(15, 4), QPointF(20, 4), QPointF(20, 9)]))
+        p.drawPolyline(QPolygonF([QPointF(20, 15), QPointF(20, 20), QPointF(15, 20)]))
+        p.drawPolyline(QPolygonF([QPointF(9, 20), QPointF(4, 20), QPointF(4, 15)]))
+        p.drawRoundedRect(QRectF(8.5, 7.5, 7, 9), 1.0, 1.0)
+
+    elif name == "undo":
+        path = QPainterPath()
+        path.moveTo(7, 9)
+        path.lineTo(14.5, 9)
+        path.arcTo(QRectF(10, 9, 10, 10), 90, -180)
+        path.lineTo(11, 19)
+        p.drawPath(path)
+        p.drawPolyline(QPolygonF([QPointF(9.5, 5.5), QPointF(5.5, 9), QPointF(9.5, 12.5)]))
+
+    elif name == "redo":
+        path = QPainterPath()
+        path.moveTo(17, 9)
+        path.lineTo(9.5, 9)
+        path.arcTo(QRectF(4, 9, 10, 10), 90, 180)
+        path.lineTo(13, 19)
+        p.drawPath(path)
+        p.drawPolyline(QPolygonF([QPointF(14.5, 5.5), QPointF(18.5, 9), QPointF(14.5, 12.5)]))
+
+    elif name == "auto_crop":
+        p.drawPolyline(QPolygonF([QPointF(6.5, 3), QPointF(6.5, 17.5), QPointF(21, 17.5)]))
+        p.drawPolyline(QPolygonF([QPointF(3, 6.5), QPointF(17.5, 6.5), QPointF(17.5, 21)]))
+        p.setPen(QPen(c, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(12, 10), QPointF(12, 14))
+        p.drawLine(QPointF(10, 12), QPointF(14, 12))
+
+    elif name == "print":
+        p.drawRect(QRectF(7, 3.5, 10, 4.5))
+        p.drawRoundedRect(QRectF(3.5, 8, 17, 8), 2.0, 2.0)
+        p.setBrush(Qt.GlobalColor.transparent)
+        p.drawRect(QRectF(7, 13.5, 10, 7))
+        p.setPen(QPen(c, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(9.5, 16.5), QPointF(14.5, 16.5))
+        p.drawLine(QPointF(9.5, 18.5), QPointF(13, 18.5))
+
+    elif name == "save":
+        path = QPainterPath()
+        path.moveTo(4, 5.5)
+        path.lineTo(16.5, 5.5)
+        path.lineTo(20, 9)
+        path.lineTo(20, 19)
+        path.arcTo(QRectF(17, 17, 3, 3), 0, -90)
+        path.lineTo(5, 20)
+        path.arcTo(QRectF(4, 17, 3, 3), 270, -90)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawRect(QRectF(8, 5.5, 6.5, 4.5))
+        p.drawRoundedRect(QRectF(7.5, 13.5, 9, 6.5), 1.0, 1.0)
+
+    elif name == "theme_sun":
+        p.drawEllipse(QPointF(12, 12), 4.0, 4.0)
+        for i in range(8):
+            angle = math.radians(i * 45)
+            p.drawLine(
+                QPointF(12 + 7.2 * math.cos(angle), 12 + 7.2 * math.sin(angle)),
+                QPointF(12 + 9.6 * math.cos(angle), 12 + 9.6 * math.sin(angle)),
+            )
+
+    elif name == "theme_moon":
+        path = QPainterPath()
+        path.moveTo(19.5, 14.5)
+        path.cubicTo(14.5, 16.2, 9.2, 11.8, 10.5, 5.2)
+        path.cubicTo(6.0, 6.2, 3.8, 10.8, 5.0, 15.2)
+        path.cubicTo(6.2, 19.8, 11.2, 22.0, 15.8, 20.2)
+        path.cubicTo(17.6, 19.5, 19.0, 17.4, 19.5, 14.5)
+        p.drawPath(path)
+
+    elif name == "update":
+        p.drawArc(QRectF(4, 4, 16, 16), 35 * 16, 260 * 16)
+        p.drawPolyline(QPolygonF([QPointF(18, 4.5), QPointF(19.2, 8.8), QPointF(14.8, 9.5)]))
+        p.drawLine(QPointF(12, 8.5), QPointF(12, 14.5))
+        p.drawPolyline(QPolygonF([QPointF(9.5, 12), QPointF(12, 14.8), QPointF(14.5, 12)]))
+
+    elif name == "select":
+        poly = QPolygonF([
+            QPointF(6, 3.5),
+            QPointF(6, 19.5),
+            QPointF(10.5, 15.2),
+            QPointF(14.2, 20.5),
+            QPointF(16.6, 19.2),
+            QPointF(13.0, 14.0),
+            QPointF(18.5, 13.5),
+        ])
+        p.setBrush(c)
+        p.setPen(QPen(c, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPolygon(poly)
+
+    elif name == "sign":
+        path = QPainterPath()
+        path.moveTo(3.5, 16.5)
+        path.cubicTo(6.5, 7.5, 9.5, 7.5, 9.5, 15.5)
+        path.cubicTo(9.5, 18.0, 12.2, 10.5, 14.0, 13.0)
+        path.cubicTo(15.2, 14.8, 17.0, 14.5, 20.5, 14.0)
+        p.drawPath(path)
+        p.setPen(QPen(c, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(3.5, 19.5), QPointF(20.5, 19.5))
+
+    elif name == "date":
+        p.drawRoundedRect(QRectF(3.5, 5.5, 17, 15), 2.5, 2.5)
+        p.drawLine(QPointF(3.5, 10.0), QPointF(20.5, 10.0))
+        p.drawLine(QPointF(8, 3.5), QPointF(8, 7.2))
+        p.drawLine(QPointF(16, 3.5), QPointF(16, 7.2))
+        p.setBrush(c)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRect(QRectF(7.2, 13.0, 3.0, 2.6))
+        p.drawRect(QRectF(13.8, 13.0, 3.0, 2.6))
+        p.drawRect(QRectF(7.2, 16.4, 3.0, 2.2))
+
+    elif name == "text":
+        p.drawLine(QPointF(5, 5.5), QPointF(19, 5.5))
+        p.drawLine(QPointF(12, 5.5), QPointF(12, 19.5))
+        p.drawLine(QPointF(8.5, 19.5), QPointF(15.5, 19.5))
+        p.drawLine(QPointF(5, 5.5), QPointF(5, 8.2))
+        p.drawLine(QPointF(19, 5.5), QPointF(19, 8.2))
+
+    elif name == "draw":
+        path = QPainterPath()
+        path.moveTo(4, 20)
+        path.lineTo(5.5, 14.5)
+        path.lineTo(15.5, 4.5)
+        path.lineTo(19.5, 8.5)
+        path.lineTo(9.5, 18.5)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(13.2, 6.8), QPointF(17.2, 10.8))
+
+    elif name == "check":
+        p.setPen(QPen(c, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPolyline(QPolygonF([QPointF(4.5, 12.5), QPointF(9.8, 18.0), QPointF(19.5, 6.5)]))
+
+    elif name == "cross":
+        p.setPen(QPen(c, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(6, 6), QPointF(18, 18))
+        p.drawLine(QPointF(18, 6), QPointF(6, 18))
+
+    elif name == "punct":
+        f = QFont("Sans Serif")
+        f.setPixelSize(16)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(0, 0, 24, 24), Qt.AlignmentFlag.AlignCenter, "，。")
+
+    elif name == "whiteout":
+        poly = QPolygonF([QPointF(4, 15.5), QPointF(12.5, 5.5), QPointF(20.5, 12.0), QPointF(12.0, 20.0), QPointF(4, 15.5)])
+        p.drawPolyline(poly)
+        p.drawLine(QPointF(9.0, 9.8), QPointF(16.2, 15.8))
+        p.drawLine(QPointF(12.0, 20.0), QPointF(20.5, 20.0))
+
+    elif name == "highlight":
+        p.drawLine(QPointF(5, 19.5), QPointF(19, 19.5))
+        path = QPainterPath()
+        path.moveTo(6.5, 16.5)
+        path.lineTo(14.5, 5.0)
+        path.lineTo(19.2, 8.8)
+        path.lineTo(11.2, 16.5)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif name == "crop":
+        p.drawPolyline(QPolygonF([QPointF(6.5, 3), QPointF(6.5, 17.5), QPointF(21, 17.5)]))
+        p.drawPolyline(QPolygonF([QPointF(3, 6.5), QPointF(17.5, 6.5), QPointF(17.5, 21)]))
+
+    elif name == "today":
+        p.drawRoundedRect(QRectF(4, 6, 16, 14), 2.0, 2.0)
+        p.drawLine(QPointF(4, 10.5), QPointF(20, 10.5))
+        p.setBrush(c)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(12, 15), 2.4, 2.4)
+
+    elif name == "page_up":
+        p.drawLine(QPointF(12, 19), QPointF(12, 5.5))
+        p.drawPolyline(QPolygonF([QPointF(6.5, 11), QPointF(12, 5.5), QPointF(17.5, 11)]))
+
+    elif name == "page_down":
+        p.drawLine(QPointF(12, 5), QPointF(12, 18.5))
+        p.drawPolyline(QPolygonF([QPointF(6.5, 13), QPointF(12, 18.5), QPointF(17.5, 13)]))
+
+    elif name == "swap":
+        p.drawLine(QPointF(5, 8.5), QPointF(19, 8.5))
+        p.drawPolyline(QPolygonF([QPointF(15.5, 5), QPointF(19, 8.5), QPointF(15.5, 12)]))
+        p.drawLine(QPointF(19, 15.5), QPointF(5, 15.5))
+        p.drawPolyline(QPolygonF([QPointF(8.5, 12), QPointF(5, 15.5), QPointF(8.5, 19)]))
+
+    elif name == "insert_pdf":
+        p.drawRoundedRect(QRectF(5, 3.5, 14, 17), 2.0, 2.0)
+        p.drawLine(QPointF(12, 8.5), QPointF(12, 15.5))
+        p.drawLine(QPointF(8.5, 12), QPointF(15.5, 12))
+
+    elif name == "rotate_ccw":
+        p.drawArc(QRectF(4.5, 4.5, 15, 15), 140 * 16, -290 * 16)
+        p.drawPolyline(QPolygonF([QPointF(5.0, 5.0), QPointF(4.5, 9.8), QPointF(9.2, 9.2)]))
+
+    elif name == "rotate_cw":
+        p.drawArc(QRectF(4.5, 4.5, 15, 15), 40 * 16, 290 * 16)
+        p.drawPolyline(QPolygonF([QPointF(19.0, 5.0), QPointF(19.5, 9.8), QPointF(14.8, 9.2)]))
+
+    elif name == "delete":
+        p.drawLine(QPointF(4.5, 6.5), QPointF(19.5, 6.5))
+        p.drawPolyline(QPolygonF([QPointF(9, 6.5), QPointF(9, 4), QPointF(15, 4), QPointF(15, 6.5)]))
+        p.drawPolyline(QPolygonF([QPointF(6.5, 6.5), QPointF(7.5, 20), QPointF(16.5, 20), QPointF(17.5, 6.5)]))
+        p.drawLine(QPointF(10.5, 10.5), QPointF(10.5, 16.5))
+        p.drawLine(QPointF(13.5, 10.5), QPointF(13.5, 16.5))
+
+    p.end()
+    return QIcon(pm)
+
+
+class UpdateCheckWorker(QThread):
+    """Background worker that queries GitHub Releases API for the latest PDFriend release."""
+
+    checkFinished = Signal(dict)
+    checkFailed = Signal(str)
+
+    def run(self) -> None:
+        req = urllib.request.Request(
+            GITHUB_RELEASES_API,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"PDFriend/{APP_VERSION}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            self.checkFinished.emit(data)
+        except urllib.error.HTTPError as exc:
+            self.checkFailed.emit(f"GitHub API 回應錯誤（HTTP {exc.code}）")
+        except Exception as exc:
+            self.checkFailed.emit(f"無法連線至 GitHub：{exc}")
+
+
+class UpdateDownloadWorker(QThread):
+    """Background worker that downloads a release asset to a local file."""
+
+    progressChanged = Signal(int, int)
+    downloadFinished = Signal(str)
+    downloadFailed = Signal(str)
+
+    def __init__(self, url: str, dest_path: str, parent=None):
+        super().__init__(parent)
+        self.url = url
+        self.dest_path = dest_path
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        req = urllib.request.Request(
+            self.url,
+            headers={"User-Agent": f"PDFriend/{APP_VERSION}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with open(self.dest_path, "wb") as f:
+                    while True:
+                        if self._cancelled:
+                            raise RuntimeError("下載已取消")
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        self.progressChanged.emit(downloaded, total)
+            self.downloadFinished.emit(self.dest_path)
+        except Exception as exc:
+            if os.path.exists(self.dest_path):
+                try:
+                    os.unlink(self.dest_path)
+                except OSError:
+                    pass
+            self.downloadFailed.emit(str(exc))
 
 
 def render_text_to_png_bytes(
@@ -845,8 +1322,17 @@ class PDFriendWindow(QMainWindow):
 
     def __init__(self, initial_pdfs: list[str] | None = None):
         super().__init__()
-        self.setWindowTitle("PDFriend")
-        self.resize(1340, 900)
+        self.setWindowTitle(f"PDFriend v{APP_VERSION}")
+        self.resize(1380, 900)
+
+        self._settings = QSettings("PDFriend", "PDFriend")
+        self._theme: str = str(self._settings.value("theme", "dark"))
+        if self._theme not in ("dark", "light"):
+            self._theme = "dark"
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._update_dl_worker: UpdateDownloadWorker | None = None
+        self._update_progress_dlg: QProgressDialog | None = None
+        self._current_mode: str | None = None
 
         self.source_docs: list[fitz.Document] = []
         self.pdf_path: Path | None = None
@@ -896,124 +1382,281 @@ class PDFriendWindow(QMainWindow):
                     self._append_pdf(extra)
 
     def _apply_stylesheet(self) -> None:
-        self.setStyleSheet("""
-            QMainWindow, QDialog {
-                background-color: #1B1E24;
-                color: #E5E7EB;
-            }
-            QToolBar {
-                background-color: #232730;
+        if self._theme == "light":
+            bg_main = "#F3F4F6"
+            bg_bar = "#FFFFFF"
+            bg_ctrl = "#F9FAFB"
+            bg_hover = "#E5E7EB"
+            bg_press = "#D1D5DB"
+            bg_input = "#FFFFFF"
+            bg_canvas = "#D5D9E0"
+            bg_list = "#FFFFFF"
+            border = "#D1D5DB"
+            border_strong = "#9CA3AF"
+            sep = "#E5E7EB"
+            fg_main = "#111827"
+            fg_sub = "#374151"
+            fg_muted = "#6B7280"
+            disabled_bg = "#F3F4F6"
+            disabled_fg = "#9CA3AF"
+            disabled_border = "#E5E7EB"
+            sel_bg = "#DBEAFE"
+            sel_fg = "#1E3A8A"
+            accent = "#2563EB"
+            accent_hover = "#1D4ED8"
+            accent_border = "#3B82F6"
+            danger_hover_bg = "#FEE2E2"
+            danger_hover_border = "#EF4444"
+            danger_hover_fg = "#B91C1C"
+            primary_disabled_bg = "#93C5FD"
+            primary_disabled_fg = "#EFF6FF"
+        else:
+            bg_main = "#181B21"
+            bg_bar = "#21252E"
+            bg_ctrl = "#2B313D"
+            bg_hover = "#363E4D"
+            bg_press = "#232832"
+            bg_input = "#181B21"
+            bg_canvas = "#2A2D35"
+            bg_list = "#1D2129"
+            border = "#3A4252"
+            border_strong = "#525D73"
+            sep = "#343B49"
+            fg_main = "#E5E7EB"
+            fg_sub = "#D1D5DB"
+            fg_muted = "#9CA3AF"
+            disabled_bg = "#21252E"
+            disabled_fg = "#6B7280"
+            disabled_border = "#2C323E"
+            sel_bg = "#1E3A8A"
+            sel_fg = "#FFFFFF"
+            accent = "#2563EB"
+            accent_hover = "#1D4ED8"
+            accent_border = "#3B82F6"
+            danger_hover_bg = "#4C1D24"
+            danger_hover_border = "#EF4444"
+            danger_hover_fg = "#FCA5A5"
+            primary_disabled_bg = "#1E3A8A"
+            primary_disabled_fg = "#93C5FD"
+
+        self.setStyleSheet(f"""
+            QMainWindow, QDialog, QProgressDialog {{
+                background-color: {bg_main};
+                color: {fg_main};
+            }}
+            QToolBar {{
+                background-color: {bg_bar};
                 border: none;
-                border-bottom: 1px solid #323846;
-                padding: 4px 6px;
+                border-bottom: 1px solid {sep};
+                padding: 5px 8px;
                 spacing: 4px;
-            }
-            QToolBar::separator {
-                background-color: #3A4150;
+            }}
+            QToolBar::separator {{
+                background-color: {sep};
                 width: 1px;
                 margin: 4px 6px;
-            }
-            QPushButton {
-                background-color: #2D3340;
-                color: #E5E7EB;
-                border: 1px solid #3B4252;
+            }}
+            QPushButton {{
+                background-color: {bg_ctrl};
+                color: {fg_main};
+                border: 1px solid {border};
                 border-radius: 6px;
-                padding: 5px 10px;
-                min-height: 20px;
-            }
-            QPushButton:hover {
-                background-color: #384050;
-                border-color: #4C566A;
-            }
-            QPushButton:pressed {
-                background-color: #252A34;
-            }
-            QPushButton:checked {
-                background-color: #2563EB;
-                border-color: #3B82F6;
+                padding: 4px 9px;
+                min-height: 22px;
+                font-size: 12px;
+            }}
+            QPushButton:hover {{
+                background-color: {bg_hover};
+                border-color: {border_strong};
+            }}
+            QPushButton:pressed {{
+                background-color: {bg_press};
+            }}
+            QPushButton:checked {{
+                background-color: {accent};
+                border-color: {accent_border};
                 color: #FFFFFF;
                 font-weight: 600;
-            }
-            QPushButton:disabled {
-                background-color: #232730;
-                color: #6B7280;
-                border-color: #2E3440;
-            }
-            QPushButton#primaryButton {
-                background-color: #2563EB;
-                border-color: #3B82F6;
+            }}
+            QPushButton:disabled {{
+                background-color: {disabled_bg};
+                color: {disabled_fg};
+                border-color: {disabled_border};
+            }}
+            QPushButton#primaryButton {{
+                background-color: {accent};
+                border-color: {accent_border};
                 color: #FFFFFF;
                 font-weight: 600;
-                padding: 5px 12px;
-            }
-            QPushButton#primaryButton:hover {
-                background-color: #1D4ED8;
-            }
-            QPushButton#primaryButton:disabled {
-                background-color: #1E3A8A;
-                color: #93C5FD;
-            }
-            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
-                background-color: #1B1E24;
-                color: #F3F4F6;
-                border: 1px solid #3B4252;
-                border-radius: 6px;
+                padding: 4px 12px;
+            }}
+            QPushButton#primaryButton:hover {{
+                background-color: {accent_hover};
+            }}
+            QPushButton#primaryButton:disabled {{
+                background-color: {primary_disabled_bg};
+                color: {primary_disabled_fg};
+                border-color: {primary_disabled_bg};
+            }}
+            QPushButton#dangerButton:hover {{
+                background-color: {danger_hover_bg};
+                border-color: {danger_hover_border};
+                color: {danger_hover_fg};
+            }}
+            QPushButton#iconButton {{
                 padding: 4px 6px;
-                min-height: 20px;
-            }
-            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-                border-color: #3B82F6;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #232730;
-                color: #E5E7EB;
-                selection-background-color: #2563EB;
-                border: 1px solid #3B4252;
-            }
-            QCheckBox, QLabel {
-                color: #D1D5DB;
-            }
-            QDockWidget {
-                color: #E5E7EB;
+            }}
+            QPushButton#updateButton {{
+                background-color: {bg_ctrl};
+                border: 1px solid {border};
+                font-weight: 500;
+            }}
+            QPushButton#updateButton:hover {{
+                border-color: {accent_border};
+                color: {accent if self._theme == "light" else "#93C5FD"};
+            }}
+            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
+                background-color: {bg_input};
+                color: {fg_main};
+                border: 1px solid {border};
+                border-radius: 6px;
+                padding: 3px 6px;
+                min-height: 22px;
+                font-size: 12px;
+            }}
+            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
+                border-color: {accent_border};
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {bg_bar};
+                color: {fg_main};
+                selection-background-color: {accent};
+                selection-color: #FFFFFF;
+                border: 1px solid {border};
+            }}
+            QCheckBox, QLabel {{
+                color: {fg_sub};
+                font-size: 12px;
+            }}
+            QDockWidget {{
+                color: {fg_main};
                 font-weight: 600;
-            }
-            QDockWidget::title {
-                background-color: #232730;
-                padding: 6px 8px;
-                border-bottom: 1px solid #323846;
-            }
-            QListWidget {
-                background-color: #1F232B;
-                border: 1px solid #323846;
+            }}
+            QDockWidget::title {{
+                background-color: {bg_bar};
+                padding: 6px 10px;
+                border-bottom: 1px solid {sep};
+                font-size: 12px;
+            }}
+            QListWidget {{
+                background-color: {bg_list};
+                border: 1px solid {sep};
                 border-radius: 6px;
                 padding: 4px;
                 outline: none;
-            }
-            QListWidget::item {
-                color: #D1D5DB;
+            }}
+            QListWidget::item {{
+                color: {fg_sub};
                 border-radius: 6px;
                 padding: 6px;
                 margin: 2px;
-            }
-            QListWidget::item:hover {
-                background-color: #2D3340;
-            }
-            QListWidget::item:selected {
-                background-color: #1E3A8A;
-                border: 1px solid #3B82F6;
-                color: #FFFFFF;
-            }
-            QGraphicsView {
+            }}
+            QListWidget::item:hover {{
+                background-color: {bg_hover};
+            }}
+            QListWidget::item:selected {{
+                background-color: {sel_bg};
+                border: 1px solid {accent_border};
+                color: {sel_fg};
+                font-weight: 600;
+            }}
+            QGraphicsView {{
                 border: none;
-                background-color: #2A2C34;
-            }
-            QStatusBar {
-                background-color: #232730;
-                color: #9CA3AF;
-                border-top: 1px solid #323846;
-                padding: 2px 8px;
-            }
+                background-color: {bg_canvas};
+            }}
+            QStatusBar {{
+                background-color: {bg_bar};
+                color: {fg_muted};
+                border-top: 1px solid {sep};
+                padding: 3px 10px;
+                font-size: 12px;
+            }}
         """)
+
+    def _icon_color(self, active: bool = False) -> QColor:
+        if active:
+            return QColor("#FFFFFF")
+        return QColor("#1F2937") if self._theme == "light" else QColor("#E5E7EB")
+
+    def _refresh_icons(self) -> None:
+        ic_size = QSize(16, 16)
+        base = self._icon_color(False)
+        white = self._icon_color(True)
+
+        button_icons: list[tuple[QPushButton, str, bool]] = [
+            (self.btn_open, "open", False),
+            (self.btn_pick_sign, "signature_file", False),
+            (self.btn_toggle_dock, "pages", self.btn_toggle_dock.isChecked()),
+            (self.btn_prev, "prev", False),
+            (self.btn_next, "next", False),
+            (self.btn_zoom_out, "zoom_out", False),
+            (self.btn_zoom_in, "zoom_in", False),
+            (self.btn_fit_width, "fit_width", False),
+            (self.btn_fit_page, "fit_page", False),
+            (self.btn_undo, "undo", False),
+            (self.btn_redo, "redo", False),
+            (self.btn_auto_crop, "auto_crop", False),
+            (self.btn_print, "print", False),
+            (self.btn_save, "save", True),
+            (self.btn_theme, "theme_sun" if self._theme == "dark" else "theme_moon", False),
+            (self.btn_update, "update", False),
+            (self.btn_reset_date, "today", False),
+            (self.btn_page_up, "page_up", False),
+            (self.btn_page_down, "page_down", False),
+            (self.btn_swap_page, "swap", False),
+            (self.btn_insert_pdf, "insert_pdf", False),
+            (self.btn_rot_ccw, "rotate_ccw", False),
+            (self.btn_rot_cw, "rotate_cw", False),
+            (self.btn_del_page, "delete", False),
+        ]
+        for btn, icon_name, is_active in button_icons:
+            btn.setIcon(make_icon(icon_name, white if is_active else base, 18))
+            btn.setIconSize(ic_size)
+
+        mode_icon_map = {
+            None: "select",
+            "sign": "sign",
+            "date": "date",
+            "text": "text",
+            "draw": "draw",
+            "check": "check",
+            "cross": "cross",
+            "punct": "punct",
+            "whiteout": "whiteout",
+            "highlight": "highlight",
+            "crop": "crop",
+        }
+        for mode_key, btn in self.mode_buttons.items():
+            icon_name = mode_icon_map[mode_key]
+            btn.setIcon(make_icon(icon_name, white if btn.isChecked() else base, 18))
+            btn.setIconSize(ic_size)
+
+        swatch_border = QColor("#9CA3AF") if self._theme == "light" else QColor("#6B7280")
+        for idx in range(self.combo_color.count()):
+            name = self.combo_color.itemText(idx)
+            if name in self.COLORS:
+                self.combo_color.setItemIcon(idx, make_color_swatch_icon(self.COLORS[name], swatch_border, 14))
+
+        if self._theme == "dark":
+            self.btn_theme.setToolTip("切換為淺色主題")
+        else:
+            self.btn_theme.setToolTip("切換為深色主題")
+
+    def _toggle_theme(self) -> None:
+        self._theme = "light" if self._theme == "dark" else "dark"
+        self._settings.setValue("theme", self._theme)
+        self._apply_stylesheet()
+        self._refresh_icons()
 
     def _build_toolbars(self) -> None:
         tb_file = QToolBar("檔案與頁面", self)
@@ -1021,49 +1664,60 @@ class PDFriendWindow(QMainWindow):
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb_file)
 
         self.btn_open = QPushButton("開啟")
+        self.btn_open.setToolTip("開啟 PDF 檔案 (Ctrl+O)")
         self.btn_open.clicked.connect(self._prompt_open_pdf)
         tb_file.addWidget(self.btn_open)
 
-        self.btn_pick_sign = QPushButton("簽名圖檔...")
+        self.btn_pick_sign = QPushButton("簽名圖檔")
         self.btn_pick_sign.setToolTip("更換預載的透明簽名 PNG")
         self.btn_pick_sign.clicked.connect(self._prompt_sign_png)
         tb_file.addWidget(self.btn_pick_sign)
 
-        self.btn_toggle_dock = QPushButton("頁面管理")
+        self.btn_toggle_dock = QPushButton("頁面面板")
         self.btn_toggle_dock.setCheckable(True)
         self.btn_toggle_dock.setChecked(True)
+        self.btn_toggle_dock.setToolTip("顯示或隱藏左側頁面縮圖與管理面板")
+        self.btn_toggle_dock.toggled.connect(lambda _checked: self._refresh_icons())
         tb_file.addWidget(self.btn_toggle_dock)
 
         tb_file.addSeparator()
 
-        self.btn_prev = QPushButton("◀")
+        self.btn_prev = QPushButton("")
+        self.btn_prev.setObjectName("iconButton")
         self.btn_prev.setFixedWidth(30)
+        self.btn_prev.setToolTip("上一頁")
         self.btn_prev.clicked.connect(lambda: self._scroll_to_page(self.current_page_idx - 1))
         tb_file.addWidget(self.btn_prev)
 
         self.spin_page = QSpinBox()
         self.spin_page.setMinimum(1)
-        self.spin_page.setFixedWidth(56)
+        self.spin_page.setFixedWidth(54)
         self.spin_page.valueChanged.connect(self._on_page_spin_changed)
         tb_file.addWidget(self.spin_page)
 
         self.lbl_total_pages = QLabel(" / 0 ")
         tb_file.addWidget(self.lbl_total_pages)
 
-        self.btn_next = QPushButton("▶")
+        self.btn_next = QPushButton("")
+        self.btn_next.setObjectName("iconButton")
         self.btn_next.setFixedWidth(30)
+        self.btn_next.setToolTip("下一頁")
         self.btn_next.clicked.connect(lambda: self._scroll_to_page(self.current_page_idx + 1))
         tb_file.addWidget(self.btn_next)
 
         tb_file.addSeparator()
 
-        self.btn_zoom_out = QPushButton("－")
+        self.btn_zoom_out = QPushButton("")
+        self.btn_zoom_out.setObjectName("iconButton")
         self.btn_zoom_out.setFixedWidth(30)
+        self.btn_zoom_out.setToolTip("縮小 (Ctrl+-)")
         self.btn_zoom_out.clicked.connect(lambda: self._zoom_by(1.0 / 1.2))
         tb_file.addWidget(self.btn_zoom_out)
 
-        self.btn_zoom_in = QPushButton("＋")
+        self.btn_zoom_in = QPushButton("")
+        self.btn_zoom_in.setObjectName("iconButton")
         self.btn_zoom_in.setFixedWidth(30)
+        self.btn_zoom_in.setToolTip("放大 (Ctrl+=)")
         self.btn_zoom_in.clicked.connect(lambda: self._zoom_by(1.2))
         tb_file.addWidget(self.btn_zoom_in)
 
@@ -1078,34 +1732,52 @@ class PDFriendWindow(QMainWindow):
         tb_file.addSeparator()
 
         self.btn_undo = QPushButton("復原")
-        self.btn_undo.setToolTip("Ctrl+Z")
+        self.btn_undo.setToolTip("復原上一步 (Ctrl+Z)")
         self.btn_undo.clicked.connect(self._undo)
         tb_file.addWidget(self.btn_undo)
 
         self.btn_redo = QPushButton("重做")
-        self.btn_redo.setToolTip("Ctrl+Y")
+        self.btn_redo.setToolTip("重做 (Ctrl+Y)")
         self.btn_redo.clicked.connect(self._redo)
         tb_file.addWidget(self.btn_redo)
 
-        self.btn_auto_crop = QPushButton("全頁去黑邊")
+        self.btn_auto_crop = QPushButton("去黑邊")
         self.btn_auto_crop.setToolTip("自動偵測並裁除所有掃描頁面的黑邊（純本機像素運算，支援 Ctrl+Z 復原）")
         self.btn_auto_crop.clicked.connect(self._auto_crop_all_pages)
         tb_file.addWidget(self.btn_auto_crop)
 
         tb_file.addSeparator()
 
-        self.btn_print = QPushButton("列印 (Ctrl+P)")
+        self.btn_print = QPushButton("列印")
+        self.btn_print.setToolTip("列印 PDF (Ctrl+P)")
         self.btn_print.clicked.connect(self._print_pdf)
         tb_file.addWidget(self.btn_print)
 
-        self.chk_rasterize = QCheckBox("全頁光柵化")
+        self.chk_rasterize = QCheckBox("光柵化")
         self.chk_rasterize.setToolTip("勾選後將整份 PDF 轉為高解析影像再儲存，徹底防擷取與編輯")
         tb_file.addWidget(self.chk_rasterize)
 
-        self.btn_save = QPushButton("儲存壓平 PDF (Ctrl+S)")
+        self.btn_save = QPushButton("儲存壓平 PDF")
         self.btn_save.setObjectName("primaryButton")
+        self.btn_save.setToolTip("儲存並壓平 PDF (Ctrl+S)")
         self.btn_save.clicked.connect(self._save_flattened_pdf)
         tb_file.addWidget(self.btn_save)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        tb_file.addWidget(spacer)
+
+        self.btn_theme = QPushButton("")
+        self.btn_theme.setObjectName("iconButton")
+        self.btn_theme.setFixedWidth(32)
+        self.btn_theme.clicked.connect(self._toggle_theme)
+        tb_file.addWidget(self.btn_theme)
+
+        self.btn_update = QPushButton("檢查更新")
+        self.btn_update.setObjectName("updateButton")
+        self.btn_update.setToolTip(f"從 GitHub ({GITHUB_REPO}) 檢查並下載最新版本（目前 v{APP_VERSION}）")
+        self.btn_update.clicked.connect(self._check_for_updates)
+        tb_file.addWidget(self.btn_update)
 
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
 
@@ -1114,30 +1786,43 @@ class PDFriendWindow(QMainWindow):
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb_tools)
 
         self.mode_buttons: dict[str | None, QPushButton] = {}
-        mode_specs = [
-            (None, "選取/移動 (Esc)"),
-            ("sign", "蓋簽名 (S)"),
-            ("date", "蓋日期 (D)"),
-            ("text", "寫文字 (T)"),
-            ("draw", "手寫筆 (P)"),
-            ("check", "✓"),
-            ("cross", "✗"),
-            ("punct", "標點 (C)"),
-            ("whiteout", "智慧遮蓋 (W)"),
-            ("highlight", "螢光筆 (H)"),
-            ("crop", "裁切 (X)"),
+        mode_groups = [
+            [(None, "選取", "選取 / 移動項目 (Esc)")],
+            [
+                ("sign", "簽名", "蓋簽名 (S)"),
+                ("date", "日期", "蓋日期 (D)"),
+                ("text", "文字", "寫文字 (T)"),
+                ("draw", "手寫筆", "自由手寫筆 (P)"),
+            ],
+            [
+                ("check", "", "勾選記號 ✓"),
+                ("cross", "", "叉號記號 ✗"),
+                ("punct", "標點", "蓋繁體中文標點符號 (C)"),
+            ],
+            [
+                ("whiteout", "智慧遮蓋", "智慧遮蓋底色 (W)"),
+                ("highlight", "螢光筆", "螢光筆標記 (H)"),
+                ("crop", "裁切", "手動裁切頁面 (X)"),
+            ],
         ]
-        for mode_key, label in mode_specs:
-            btn = QPushButton(label)
-            btn.setCheckable(True)
-            btn.setChecked(mode_key is None)
-            btn.clicked.connect(lambda _=False, m=mode_key: self._set_mode(m))
-            tb_tools.addWidget(btn)
-            self.mode_buttons[mode_key] = btn
+        for group_idx, group in enumerate(mode_groups):
+            if group_idx > 0:
+                tb_tools.addSeparator()
+            for mode_key, label, tooltip in group:
+                btn = QPushButton(label)
+                btn.setCheckable(True)
+                btn.setChecked(mode_key is None)
+                btn.setToolTip(tooltip)
+                if not label:
+                    btn.setObjectName("iconButton")
+                    btn.setFixedWidth(32)
+                btn.clicked.connect(lambda _=False, m=mode_key: self._set_mode(m))
+                tb_tools.addWidget(btn)
+                self.mode_buttons[mode_key] = btn
 
         self.combo_punct = QComboBox()
         self.combo_punct.addItems(self.PUNCTUATIONS)
-        self.combo_punct.setFixedWidth(64)
+        self.combo_punct.setFixedWidth(60)
         self.combo_punct.setToolTip("選擇繁體中文標點符號並進入蓋章模式")
         self.combo_punct.activated.connect(lambda _idx=0: self._set_mode("punct"))
         tb_tools.addWidget(self.combo_punct)
@@ -1146,7 +1831,7 @@ class PDFriendWindow(QMainWindow):
 
         tb_tools.addWidget(QLabel(" 文字/日期: "))
         self.edit_date = QLineEdit(datetime.date.today().strftime("%Y-%m-%d"))
-        self.edit_date.setFixedWidth(135)
+        self.edit_date.setFixedWidth(130)
         self.edit_date.setToolTip("可修改日期或預設文字；選取頁面文字時會同步更新")
         self.edit_date.textChanged.connect(self._on_text_controls_changed)
         tb_tools.addWidget(self.edit_date)
@@ -1161,7 +1846,7 @@ class PDFriendWindow(QMainWindow):
         self.spin_fontsize.setRange(6.0, 72.0)
         self.spin_fontsize.setValue(12.0)
         self.spin_fontsize.setSingleStep(1.0)
-        self.spin_fontsize.setFixedWidth(64)
+        self.spin_fontsize.setFixedWidth(62)
         self.spin_fontsize.valueChanged.connect(self._on_text_controls_changed)
         tb_tools.addWidget(self.spin_fontsize)
 
@@ -1170,12 +1855,14 @@ class PDFriendWindow(QMainWindow):
         self.spin_penwidth.setRange(0.5, 12.0)
         self.spin_penwidth.setValue(2.5)
         self.spin_penwidth.setSingleStep(0.5)
-        self.spin_penwidth.setFixedWidth(58)
+        self.spin_penwidth.setFixedWidth(56)
         self.spin_penwidth.valueChanged.connect(self._on_pen_controls_changed)
         tb_tools.addWidget(self.spin_penwidth)
 
         self.combo_color = QComboBox()
+        self.combo_color.setIconSize(QSize(14, 14))
         self.combo_color.addItems(list(self.COLORS.keys()))
+        self.combo_color.setToolTip("文字與手寫筆顏色")
         self.combo_color.currentTextChanged.connect(self._on_text_controls_changed)
         self.combo_color.currentTextChanged.connect(self._on_pen_controls_changed)
         tb_tools.addWidget(self.combo_color)
@@ -1192,37 +1879,46 @@ class PDFriendWindow(QMainWindow):
         layout.setSpacing(6)
 
         row1 = QHBoxLayout()
-        self.btn_page_up = QPushButton("↑ 上移")
+        row1.setSpacing(4)
+        self.btn_page_up = QPushButton("上移")
         self.btn_page_up.setToolTip("與上一頁交換 (Alt+Up)")
         self.btn_page_up.clicked.connect(lambda: self._move_current_page(-1))
         row1.addWidget(self.btn_page_up)
 
-        self.btn_page_down = QPushButton("↓ 下移")
+        self.btn_page_down = QPushButton("下移")
         self.btn_page_down.setToolTip("與下一頁交換 (Alt+Down)")
         self.btn_page_down.clicked.connect(lambda: self._move_current_page(1))
         row1.addWidget(self.btn_page_down)
         layout.addLayout(row1)
 
         row2 = QHBoxLayout()
-        self.btn_swap_page = QPushButton("⇄ 交換頁面...")
+        row2.setSpacing(4)
+        self.btn_swap_page = QPushButton("交換頁面")
+        self.btn_swap_page.setToolTip("指定兩頁交換順序...")
         self.btn_swap_page.clicked.connect(self._prompt_swap_page)
         row2.addWidget(self.btn_swap_page)
 
-        self.btn_insert_pdf = QPushButton("＋ 插入 PDF")
+        self.btn_insert_pdf = QPushButton("插入 PDF")
+        self.btn_insert_pdf.setToolTip("在目前頁面之後插入另一份 PDF")
         self.btn_insert_pdf.clicked.connect(self._prompt_insert_pdf)
         row2.addWidget(self.btn_insert_pdf)
         layout.addLayout(row2)
 
         row3 = QHBoxLayout()
-        self.btn_rot_ccw = QPushButton("↺ 左轉")
+        row3.setSpacing(4)
+        self.btn_rot_ccw = QPushButton("左轉")
+        self.btn_rot_ccw.setToolTip("逆時針旋轉 90°")
         self.btn_rot_ccw.clicked.connect(lambda: self._rotate_current_page(-90))
         row3.addWidget(self.btn_rot_ccw)
 
-        self.btn_rot_cw = QPushButton("↻ 右轉")
+        self.btn_rot_cw = QPushButton("右轉")
+        self.btn_rot_cw.setToolTip("順時針旋轉 90°")
         self.btn_rot_cw.clicked.connect(lambda: self._rotate_current_page(90))
         row3.addWidget(self.btn_rot_cw)
 
-        self.btn_del_page = QPushButton("🗑 刪頁")
+        self.btn_del_page = QPushButton("刪頁")
+        self.btn_del_page.setObjectName("dangerButton")
+        self.btn_del_page.setToolTip("刪除目前頁面")
         self.btn_del_page.clicked.connect(self._delete_current_page)
         row3.addWidget(self.btn_del_page)
         layout.addLayout(row3)
@@ -1234,9 +1930,182 @@ class PDFriendWindow(QMainWindow):
         layout.addWidget(self.list_thumbs)
 
         self.dock_pages.setWidget(container)
-        self.dock_pages.setMinimumWidth(210)
-        self.dock_pages.setMaximumWidth(260)
+        self.dock_pages.setMinimumWidth(216)
+        self.dock_pages.setMaximumWidth(270)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.dock_pages)
+        self._refresh_icons()
+
+    def _check_for_updates(self) -> None:
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("檢查中...")
+        self.statusBar().showMessage(f"正在從 GitHub ({GITHUB_REPO}) 檢查最新版本...")
+        worker = UpdateCheckWorker(self)
+        worker.checkFinished.connect(self._on_update_check_finished)
+        worker.checkFailed.connect(self._on_update_check_failed)
+        self._update_check_worker = worker
+        worker.start()
+
+    def _reset_update_button(self) -> None:
+        self.btn_update.setEnabled(True)
+        self.btn_update.setText("檢查更新")
+
+    def _on_update_check_failed(self, error_msg: str) -> None:
+        self._reset_update_button()
+        self.statusBar().showMessage(f"檢查更新失敗：{error_msg}", 6000)
+        QMessageBox.warning(self, "檢查更新失敗", f"無法取得最新版本資訊：\n{error_msg}")
+
+    def _on_update_check_finished(self, data: dict) -> None:
+        self._reset_update_button()
+        latest_tag = str(data.get("tag_name") or "").strip()
+        html_url = str(data.get("html_url") or GITHUB_RELEASES_URL)
+        notes = str(data.get("body") or "").strip()
+        assets = data.get("assets") or []
+
+        if not latest_tag:
+            QMessageBox.warning(self, "檢查更新失敗", "GitHub 回傳的 Release 資訊缺少版本標籤。")
+            return
+
+        if not _is_newer_version(latest_tag, APP_VERSION):
+            self.statusBar().showMessage(f"目前已是最新版本（v{APP_VERSION}）", 5000)
+            QMessageBox.information(
+                self,
+                "檢查更新",
+                f"目前已是最新版本：v{APP_VERSION}\n（GitHub 最新 Release：{latest_tag}）",
+            )
+            return
+
+        is_win_exe = sys.platform == "win32" and getattr(sys, "frozen", False)
+        exe_asset = None
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            if name.lower() == "pdfriend.exe":
+                exe_asset = asset
+                break
+        if exe_asset is None:
+            for asset in assets:
+                name = str(asset.get("name") or "")
+                if name.lower().endswith(".exe"):
+                    exe_asset = asset
+                    break
+
+        notes_preview = f"\n\n更新說明：\n{notes[:600]}" if notes else ""
+        if is_win_exe and exe_asset and exe_asset.get("browser_download_url"):
+            reply = QMessageBox.question(
+                self,
+                "發現新版本",
+                f"發現新版本：{latest_tag}（目前版本：v{APP_VERSION}）{notes_preview}\n\n"
+                "是否立即下載並自動替換更新 PDFriend.exe？\n"
+                "（請先儲存尚未存檔的 PDF，更新完成後程式會自動重啟。）",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._start_windows_update_download(
+                    str(exe_asset["browser_download_url"]),
+                    str(exe_asset.get("name") or "PDFriend.exe"),
+                    latest_tag,
+                )
+        else:
+            reason = (
+                "目前並非 Windows 打包執行檔模式（PDFriend.exe），無法自動替換。"
+                if not is_win_exe
+                else "此 Release 尚未附加 Windows EXE 檔案。"
+            )
+            reply = QMessageBox.question(
+                self,
+                "發現新版本",
+                f"發現新版本：{latest_tag}（目前版本：v{APP_VERSION}）{notes_preview}\n\n"
+                f"{reason}\n是否開啟瀏覽器前往 GitHub Release 下載頁面？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                QDesktopServices.openUrl(QUrl(html_url))
+
+    def _start_windows_update_download(self, url: str, asset_name: str, latest_tag: str) -> None:
+        tmp_dir = Path(tempfile.gettempdir()) / "pdfriend_update"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        dest_exe = str(tmp_dir / f"{latest_tag}_{asset_name}")
+
+        dlg = QProgressDialog(f"正在下載 {asset_name} ({latest_tag})...", "取消", 0, 100, self)
+        dlg.setWindowTitle("下載更新")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+        self._update_progress_dlg = dlg
+
+        worker = UpdateDownloadWorker(url, dest_exe, self)
+        self._update_dl_worker = worker
+
+        def on_progress(downloaded: int, total: int) -> None:
+            if total > 0:
+                dlg.setMaximum(100)
+                dlg.setValue(min(100, int(downloaded * 100 / total)))
+                mb_done = downloaded / (1024 * 1024)
+                mb_total = total / (1024 * 1024)
+                dlg.setLabelText(f"正在下載 {asset_name} ({latest_tag})… {mb_done:.1f} / {mb_total:.1f} MB")
+            else:
+                dlg.setMaximum(0)
+                mb_done = downloaded / (1024 * 1024)
+                dlg.setLabelText(f"正在下載 {asset_name} ({latest_tag})… {mb_done:.1f} MB")
+
+        def on_finished(downloaded_path: str) -> None:
+            dlg.close()
+            self._update_progress_dlg = None
+            self._apply_windows_update_and_restart(downloaded_path, latest_tag)
+
+        def on_failed(msg: str) -> None:
+            dlg.close()
+            self._update_progress_dlg = None
+            if msg == "下載已取消":
+                self.statusBar().showMessage("已取消更新下載", 4000)
+            else:
+                QMessageBox.critical(self, "下載更新失敗", f"下載更新檔時發生錯誤：\n{msg}")
+
+        dlg.canceled.connect(worker.cancel)
+        worker.progressChanged.connect(on_progress)
+        worker.downloadFinished.connect(on_finished)
+        worker.downloadFailed.connect(on_failed)
+        worker.start()
+
+    def _apply_windows_update_and_restart(self, new_exe_path: str, latest_tag: str) -> None:
+        current_exe = sys.executable
+        pid = os.getpid()
+        bat_path = Path(tempfile.gettempdir()) / f"pdfriend_apply_update_{pid}.bat"
+        bat_content = (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            "chcp 65001 >nul\r\n"
+            ":wait_loop\r\n"
+            f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
+            "if not errorlevel 1 (\r\n"
+            "  ping 127.0.0.1 -n 2 >nul\r\n"
+            "  goto wait_loop\r\n"
+            ")\r\n"
+            f'move /Y "{new_exe_path}" "{current_exe}" >nul\r\n'
+            f'start "" "{current_exe}"\r\n'
+            'del "%~f0" >nul 2>&1\r\n'
+        )
+        try:
+            bat_path.write_text(bat_content, encoding="utf-8")
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen(
+                ["cmd.exe", "/C", str(bat_path)],
+                creationflags=creation_flags,
+                close_fds=True,
+            )
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "套用更新失敗",
+                f"已下載 {latest_tag} 至：\n{new_exe_path}\n\n但無法啟動自動替換程序：{exc}",
+            )
+            return
+
+        self.statusBar().showMessage(f"正在套用更新 {latest_tag} 並重新啟動 PDFriend...")
+        QApplication.quit()
 
     def _build_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._prompt_open_pdf)
@@ -1328,11 +2197,13 @@ class PDFriendWindow(QMainWindow):
 
     def _set_mode(self, mode: str | None) -> None:
         if mode == "sign" and (self.sign_pixmap is None or self.sign_pixmap.isNull()):
-            QMessageBox.warning(self, "尚未載入簽名圖", "請先點選「簽名圖檔...」選擇你的透明簽名 PNG。")
+            QMessageBox.warning(self, "尚未載入簽名圖", "請先點選「簽名圖檔」選擇你的透明簽名 PNG。")
             mode = None
+        self._current_mode = mode
         self.view.set_place_mode(mode)
         for key, btn in self.mode_buttons.items():
             btn.setChecked(key == mode)
+        self._refresh_icons()
 
         hints = {
             "sign": "簽名模式：點擊頁面放置簽名",
@@ -1459,7 +2330,7 @@ class PDFriendWindow(QMainWindow):
         self.redo_stack.clear()
         self.dirty = False
         self.view.fit_mode = "width"
-        self.setWindowTitle(f"PDFriend — {path.name}")
+        self.setWindowTitle(f"PDFriend v{APP_VERSION} — {path.name}")
         self._rebuild_scene_and_thumbs(scroll_to=0)
         QTimer.singleShot(0, self._fit_width)
         self._update_ui_state()
@@ -2635,6 +3506,7 @@ def main() -> int:
     app.setApplicationName("PDFriend")
     app.setApplicationDisplayName("PDFriend")
     app.setDesktopFileName("pdfriend")
+    app.setWindowIcon(make_app_icon())
     win = PDFriendWindow(sys.argv[1:])
     win.show()
     return app.exec()
