@@ -1,5 +1,7 @@
 # PDFriend
 
+<img src="assets/logo.png" alt="PDFriend Logo" width="120" />
+
 A lightweight desktop GUI tool built with PySide6 and PyMuPDF to sign, write, stamp, reorder/rotate/crop pages, print, and flatten PDFs locally.
 
 ## Features
