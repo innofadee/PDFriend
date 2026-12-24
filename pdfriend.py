@@ -76,6 +76,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressDialog,
     QPushButton,
     QRadioButton,
@@ -87,7 +88,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "0.1.1"
+APP_VERSION = "1.0.0"
 GITHUB_REPO = "innofadee/PDFriend"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -156,8 +157,28 @@ def make_color_swatch_icon(rgb: tuple[float, float, float], border_color: QColor
     return QIcon(pm)
 
 
+def _find_asset(filename: str) -> Path | None:
+    """Locate a bundled asset in PyInstaller _MEIPASS, source tree, or executable dir."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / filename)
+    candidates.append(Path(__file__).resolve().parent / "assets" / filename)
+    candidates.append(Path(sys.executable).resolve().parent / "assets" / filename)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def make_app_icon() -> QIcon:
-    """Generate a crisp multi-size PDFriend application & window icon via QPainter."""
+    """Load the bundled application icon, falling back to a QPainter vector icon."""
+    for asset_name in ("logo.ico", "logo.png"):
+        asset_path = _find_asset(asset_name)
+        if asset_path is not None:
+            icon = QIcon(str(asset_path))
+            if not icon.isNull():
+                return icon
     icon = QIcon()
     for size in (16, 32, 48, 64, 128):
         pm = QPixmap(size, size)
@@ -213,6 +234,35 @@ def make_app_icon() -> QIcon:
         p.end()
         icon.addPixmap(pm)
     return icon
+
+
+def make_toolbar_logo_pixmap(size: int = 28) -> QPixmap:
+    """Render the PDFriend logo for the top-left toolbar corner with crisp HiDPI scaling."""
+    dpr = 2
+    logo_path = _find_asset("logo.png")
+    if logo_path is not None:
+        src = QPixmap(str(logo_path))
+        if not src.isNull():
+            out = QPixmap(size * dpr, size * dpr)
+            out.setDevicePixelRatio(dpr)
+            out.fill(Qt.GlobalColor.transparent)
+            p = QPainter(out)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            clip = QPainterPath()
+            radius = size * 0.22
+            clip.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+            p.setClipPath(clip)
+            scaled = src.scaled(
+                size * dpr,
+                size * dpr,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            p.drawPixmap(QRectF(0, 0, size, size), scaled, QRectF(scaled.rect()))
+            p.end()
+            return out
+    return make_app_icon().pixmap(size, size)
 
 
 def make_icon(name: str, color: QColor | str, size: int = 18) -> QIcon:
@@ -514,6 +564,12 @@ def make_icon(name: str, color: QColor | str, size: int = 18) -> QIcon:
         p.drawPolyline(QPolygonF([QPointF(16, 20), QPointF(20, 20), QPointF(20, 16)]))
         p.drawLine(QPointF(5, 12), QPointF(19, 12))
         p.drawLine(QPointF(9, 9), QPointF(12, 16))
+
+    elif name == "form":
+        p.drawRoundedRect(QRectF(4, 3.5, 16, 17), 2.0, 2.0)
+        p.drawRect(QRectF(7, 7.5, 3.5, 3.5))
+        p.drawLine(QPointF(12.5, 9.2), QPointF(17.5, 9.2))
+        p.drawRect(QRectF(7, 13.5, 10, 3.5))
         p.drawLine(QPointF(15, 9), QPointF(12, 16))
 
     elif name == "export_md":
@@ -787,6 +843,194 @@ class PageState:
     rotation: int = 0
     crop_margins: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     items: list[dict] = field(default_factory=list)
+    form_values: dict[int, object] = field(default_factory=dict)
+
+
+def _widget_rect_to_disp(
+    w_rect: fitz.Rect,
+    src_rect: fitz.Rect,
+    rotation: int,
+    crop_margins: tuple[float, float, float, float],
+) -> QRectF | None:
+    """Map a PyMuPDF widget rect from source page coordinates to displayed page point coordinates."""
+    W = src_rect.width
+    H = src_rect.height
+    rot = rotation % 360
+
+    def _map_pt(x: float, y: float) -> tuple[float, float]:
+        rx = x - src_rect.x0
+        ry = y - src_rect.y0
+        if rot == 90:
+            return (H - ry, rx)
+        if rot == 180:
+            return (W - rx, H - ry)
+        if rot == 270:
+            return (ry, W - rx)
+        return (rx, ry)
+
+    pts = [
+        _map_pt(w_rect.x0, w_rect.y0),
+        _map_pt(w_rect.x1, w_rect.y1),
+    ]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    l, t, r, b = crop_margins
+    disp_w = (H if rot in (90, 270) else W) - l - r
+    disp_h = (W if rot in (90, 270) else H) - t - b
+    dx0 = max(0.0, min(xs) - l)
+    dy0 = max(0.0, min(ys) - t)
+    dx1 = min(disp_w, max(xs) - l)
+    dy1 = min(disp_h, max(ys) - t)
+    if dx1 - dx0 < 2.0 or dy1 - dy0 < 2.0:
+        return None
+    return QRectF(dx0, dy0, dx1 - dx0, dy1 - dy0)
+
+
+def _is_widget_checked(widget: fitz.Widget) -> bool:
+    """Return whether a PDF checkbox or radio button widget is currently checked."""
+    val = str(widget.field_value or "").strip()
+    return bool(val) and val.lower() != "off"
+
+
+class FormFieldItem(QGraphicsObject):
+    """Interactive overlay for a native PDF AcroForm widget."""
+
+    clicked = Signal(int, int)
+
+    def __init__(
+        self,
+        page_idx: int,
+        widget_idx: int,
+        field_type: int,
+        field_name: str,
+        field_label: str,
+        rect_sc: QRectF,
+        current_value: object,
+        is_modified: bool,
+        fontsize_pt: float = 0.0,
+        text_color: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        multiline: bool = False,
+        highlight_mode: bool = False,
+    ):
+        super().__init__()
+        self.page_idx = page_idx
+        self.widget_idx = widget_idx
+        self.field_type = field_type
+        self.field_name = field_name
+        self.field_label = field_label
+        self._rect = rect_sc
+        self.current_value = current_value
+        self.is_modified = is_modified
+        self.fontsize_pt = fontsize_pt
+        self.text_color = text_color
+        self.multiline = multiline
+        self.highlight_mode = highlight_mode
+        self._hovered = False
+        self.setAcceptHoverEvents(True)
+        self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        tip = field_label or field_name or "表單欄位"
+        self.setToolTip(f"{tip}（點擊填寫）")
+
+    def boundingRect(self) -> QRectF:
+        return self._rect.adjusted(-2, -2, 2, 2)
+
+    def set_value(self, value: object) -> None:
+        self.current_value = value
+        self.is_modified = True
+        self.update()
+
+    def set_highlight_mode(self, enabled: bool) -> None:
+        if self.highlight_mode != enabled:
+            self.highlight_mode = enabled
+            self.update()
+
+    def hoverEnterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().hoverLeaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            views = self.scene().views() if self.scene() else []
+            place_mode = getattr(views[0], "place_mode", None) if views else None
+            if place_mode in (None, "form"):
+                self.clicked.emit(self.page_idx, self.widget_idx)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = self._rect
+
+        if self.is_modified:
+            if self.field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
+                inner = r.adjusted(1.5, 1.5, -1.5, -1.5)
+                painter.fillRect(inner, QColor(255, 255, 255, 240))
+                if self.current_value:
+                    pen = QPen(QColor(17, 24, 39), max(1.8, min(inner.width(), inner.height()) * 0.16))
+                    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                    painter.setPen(pen)
+                    p1 = QPointF(inner.left() + inner.width() * 0.2, inner.top() + inner.height() * 0.55)
+                    p2 = QPointF(inner.left() + inner.width() * 0.43, inner.top() + inner.height() * 0.78)
+                    p3 = QPointF(inner.left() + inner.width() * 0.82, inner.top() + inner.height() * 0.24)
+                    painter.drawPolyline(QPolygonF([p1, p2, p3]))
+            elif self.field_type == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
+                inner = r.adjusted(1.5, 1.5, -1.5, -1.5)
+                painter.fillRect(inner, QColor(255, 255, 255, 240))
+                d = min(inner.width(), inner.height()) * 0.82
+                cx, cy = inner.center().x(), inner.center().y()
+                painter.setPen(QPen(QColor(55, 65, 81), 1.4))
+                painter.setBrush(QBrush(QColor(255, 255, 255)))
+                painter.drawEllipse(QPointF(cx, cy), d / 2, d / 2)
+                if self.current_value:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QBrush(QColor(17, 24, 39)))
+                    painter.drawEllipse(QPointF(cx, cy), d * 0.28, d * 0.28)
+            else:
+                painter.fillRect(r, QColor(255, 255, 255, 245))
+                text = str(self.current_value or "")
+                if text:
+                    fs_pt = self.fontsize_pt if self.fontsize_pt and self.fontsize_pt > 0 else max(
+                        8.0, min(14.0, (r.height() / RENDER_SCALE) * 0.68)
+                    )
+                    font = QFont()
+                    font.setPointSizeF(fs_pt * RENDER_SCALE * 0.75)
+                    painter.setFont(font)
+                    col = self.text_color if len(self.text_color) == 3 else (0.0, 0.0, 0.0)
+                    painter.setPen(QColor.fromRgbF(col[0], col[1], col[2]))
+                    pad_rect = r.adjusted(3.0, 1.5, -3.0, -1.5)
+                    if self.multiline:
+                        painter.drawText(
+                            pad_rect,
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                            text,
+                        )
+                    else:
+                        painter.drawText(
+                            pad_rect,
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                            text,
+                        )
+
+        if self._hovered or self.highlight_mode:
+            fill_alpha = 32 if self._hovered else 18
+            border_alpha = 210 if self._hovered else 135
+            painter.setBrush(QBrush(QColor(37, 99, 235, fill_alpha)))
+            pen = QPen(
+                QColor(37, 99, 235, border_alpha),
+                1.6 if self._hovered else 1.1,
+                Qt.PenStyle.SolidLine if self._hovered else Qt.PenStyle.DashLine,
+            )
+            painter.setPen(pen)
+            painter.drawRoundedRect(r, 2.0, 2.0)
 
 
 @dataclass
@@ -1845,6 +2089,7 @@ class PDFriendWindow(QMainWindow):
         mode_icon_map = {
             None: "select",
             "text_select": "text_select",
+            "form": "form",
             "sign": "sign",
             "date": "date",
             "text": "text",
@@ -1882,6 +2127,13 @@ class PDFriendWindow(QMainWindow):
         tb_file = QToolBar("檔案與頁面", self)
         tb_file.setMovable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb_file)
+
+        self.lbl_logo = QLabel()
+        self.lbl_logo.setPixmap(make_toolbar_logo_pixmap(28))
+        self.lbl_logo.setFixedSize(34, 28)
+        self.lbl_logo.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_logo.setToolTip(f"PDFriend v{APP_VERSION}")
+        tb_file.addWidget(self.lbl_logo)
 
         self.btn_open = QPushButton("開啟")
         self.btn_open.setToolTip("開啟 PDF 檔案 (Ctrl+O)")
@@ -2020,6 +2272,7 @@ class PDFriendWindow(QMainWindow):
             [
                 (None, "選取", "選取 / 移動項目 (Esc)"),
                 ("text_select", "選取文字", "選取頁面文字並複製 (V)"),
+                ("form", "填寫表單", "點擊填寫 PDF 原生互動式表單欄位 (F)"),
             ],
             [
                 ("sign", "簽名", "蓋簽名 (S)"),
@@ -2375,6 +2628,7 @@ class PDFriendWindow(QMainWindow):
         if not event.modifiers():
             mode_keys = {
                 Qt.Key.Key_V: "text_select",
+                Qt.Key.Key_F: "form",
                 Qt.Key.Key_S: "sign",
                 Qt.Key.Key_D: "date",
                 Qt.Key.Key_T: "text",
@@ -2446,8 +2700,13 @@ class PDFriendWindow(QMainWindow):
             btn.setChecked(key == mode)
         self._refresh_icons()
 
+        for item in self.scene.items():
+            if isinstance(item, FormFieldItem):
+                item.set_highlight_mode(mode == "form")
+
         hints = {
             "text_select": "文字選取模式：拖曳或雙擊選取頁面文字，Ctrl+C 複製，右鍵可套用螢光筆（按 Esc 清除/結束）",
+            "form": "表單填寫模式：點擊藍色框線欄位即可輸入文字、勾選核取方塊或選擇下拉選項（按 Esc 結束）",
             "sign": "簽名模式：點擊頁面放置簽名",
             "date": "日期模式：點擊頁面放置日期",
             "text": "文字模式：點擊頁面輸入並放置文字",
@@ -2576,6 +2835,12 @@ class PDFriendWindow(QMainWindow):
         self._rebuild_scene_and_thumbs(scroll_to=0)
         QTimer.singleShot(0, self._fit_width)
         self._update_ui_state()
+        form_cnt = self._count_fillable_widgets()
+        if form_cnt > 0:
+            self.statusBar().showMessage(
+                f"已開啟 {path.name}（偵測到 {form_cnt} 個可填寫表單欄位，按 F 切換表單模式或直接點擊欄位填寫）",
+                7000,
+            )
 
     def _append_pdf(self, path: Path, insert_after: int | None = None) -> None:
         try:
@@ -2729,6 +2994,170 @@ class PDFriendWindow(QMainWindow):
                 item.setPos(ox, oy)
                 item.setZValue(12)
                 self.scene.addItem(item)
+
+        self._populate_page_form_fields(page_idx)
+
+    _FILLABLE_WIDGET_TYPES = {
+        fitz.PDF_WIDGET_TYPE_TEXT,
+        fitz.PDF_WIDGET_TYPE_CHECKBOX,
+        fitz.PDF_WIDGET_TYPE_RADIOBUTTON,
+        fitz.PDF_WIDGET_TYPE_COMBOBOX,
+        fitz.PDF_WIDGET_TYPE_LISTBOX,
+    }
+
+    def _count_fillable_widgets(self) -> int:
+        total = 0
+        for st in self.page_states:
+            src_page = self.source_docs[st.source_doc_idx].load_page(st.source_page_idx)
+            for w in src_page.widgets():
+                if w.field_type in self._FILLABLE_WIDGET_TYPES and not (w.field_flags & fitz.PDF_FIELD_IS_READ_ONLY):
+                    total += 1
+        return total
+
+    def _populate_page_form_fields(self, page_idx: int) -> None:
+        layout = self.page_layouts[page_idx]
+        state = self.page_states[page_idx]
+        ox, oy = layout.scene_rect.x(), layout.scene_rect.y()
+        src_page = self.source_docs[state.source_doc_idx].load_page(state.source_page_idx)
+        src_rect = src_page.rect
+
+        for w_idx, w in enumerate(src_page.widgets()):
+            if w.field_type not in self._FILLABLE_WIDGET_TYPES:
+                continue
+            if w.field_flags & fitz.PDF_FIELD_IS_READ_ONLY:
+                continue
+            disp_rect = _widget_rect_to_disp(w.rect, src_rect, state.rotation, state.crop_margins)
+            if disp_rect is None:
+                continue
+            rect_sc = QRectF(
+                ox + disp_rect.x() * RENDER_SCALE,
+                oy + disp_rect.y() * RENDER_SCALE,
+                disp_rect.width() * RENDER_SCALE,
+                disp_rect.height() * RENDER_SCALE,
+            )
+            is_modified = w_idx in state.form_values
+            if is_modified:
+                val = state.form_values[w_idx]
+            elif w.field_type in (fitz.PDF_WIDGET_TYPE_CHECKBOX, fitz.PDF_WIDGET_TYPE_RADIOBUTTON):
+                val = _is_widget_checked(w)
+            else:
+                val = str(w.field_value or "")
+
+            tc = tuple(float(c) for c in (w.text_color or (0.0, 0.0, 0.0)))
+            if len(tc) != 3:
+                tc = (0.0, 0.0, 0.0)
+            multiline = bool(w.field_flags & fitz.PDF_TX_FIELD_IS_MULTILINE)
+            ff_item = FormFieldItem(
+                page_idx=page_idx,
+                widget_idx=w_idx,
+                field_type=w.field_type,
+                field_name=w.field_name or "",
+                field_label=w.field_label or "",
+                rect_sc=rect_sc,
+                current_value=val,
+                is_modified=is_modified,
+                fontsize_pt=float(w.text_fontsize or 0.0),
+                text_color=tc,
+                multiline=multiline,
+                highlight_mode=(self._current_mode == "form"),
+            )
+            ff_item.setZValue(7)
+            ff_item.clicked.connect(self._on_form_field_clicked)
+            self.scene.addItem(ff_item)
+
+    def _find_form_item(self, page_idx: int, widget_idx: int) -> FormFieldItem | None:
+        for item in self.scene.items():
+            if isinstance(item, FormFieldItem) and item.page_idx == page_idx and item.widget_idx == widget_idx:
+                return item
+        return None
+
+    def _prompt_form_text(self, title: str, initial: str, multiline: bool) -> tuple[str, bool]:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setMinimumWidth(360)
+        layout = QVBoxLayout(dlg)
+        if multiline:
+            editor = QPlainTextEdit(initial)
+            editor.setMinimumHeight(110)
+            layout.addWidget(editor)
+        else:
+            editor = QLineEdit(initial)
+            editor.selectAll()
+            layout.addWidget(editor)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        layout.addWidget(btns)
+        editor.setFocus()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            return (editor.toPlainText() if multiline else editor.text()), True
+        return initial, False
+
+    def _on_form_field_clicked(self, page_idx: int, widget_idx: int) -> None:
+        if not (0 <= page_idx < len(self.page_states)):
+            return
+        state = self.page_states[page_idx]
+        src_page = self.source_docs[state.source_doc_idx].load_page(state.source_page_idx)
+        widgets = list(src_page.widgets())
+        if not (0 <= widget_idx < len(widgets)):
+            return
+        w = widgets[widget_idx]
+        title = w.field_label or w.field_name or "填寫表單欄位"
+
+        if w.field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
+            cur = bool(state.form_values[widget_idx]) if widget_idx in state.form_values else _is_widget_checked(w)
+            new_val = not cur
+            self._push_undo()
+            state.form_values[widget_idx] = new_val
+            ff_item = self._find_form_item(page_idx, widget_idx)
+            if ff_item is not None:
+                ff_item.set_value(new_val)
+            self.dirty = True
+            self._update_ui_state()
+
+        elif w.field_type == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
+            self._push_undo()
+            group_name = w.field_name or ""
+            for idx_other, other in enumerate(widgets):
+                if other.field_type == fitz.PDF_WIDGET_TYPE_RADIOBUTTON and (other.field_name or "") == group_name:
+                    is_target = idx_other == widget_idx
+                    state.form_values[idx_other] = is_target
+                    ff_other = self._find_form_item(page_idx, idx_other)
+                    if ff_other is not None:
+                        ff_other.set_value(is_target)
+            self.dirty = True
+            self._update_ui_state()
+
+        elif w.field_type in (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX):
+            choices = [str(c) for c in (w.choice_values or [])]
+            cur = str(state.form_values[widget_idx]) if widget_idx in state.form_values else str(w.field_value or "")
+            editable = bool(w.field_flags & fitz.PDF_CH_FIELD_IS_EDIT)
+            if choices:
+                cur_idx = choices.index(cur) if cur in choices else 0
+                chosen, ok = QInputDialog.getItem(self, title, "請選擇項目：", choices, cur_idx, editable)
+            else:
+                chosen, ok = self._prompt_form_text(title, cur, multiline=False)
+            if ok:
+                self._push_undo()
+                state.form_values[widget_idx] = chosen
+                ff_item = self._find_form_item(page_idx, widget_idx)
+                if ff_item is not None:
+                    ff_item.set_value(chosen)
+                self.dirty = True
+                self._update_ui_state()
+
+        elif w.field_type == fitz.PDF_WIDGET_TYPE_TEXT:
+            cur = str(state.form_values[widget_idx]) if widget_idx in state.form_values else str(w.field_value or "")
+            multiline = bool(w.field_flags & fitz.PDF_TX_FIELD_IS_MULTILINE)
+            new_text, ok = self._prompt_form_text(title, cur, multiline=multiline)
+            if ok:
+                self._push_undo()
+                state.form_values[widget_idx] = new_text
+                ff_item = self._find_form_item(page_idx, widget_idx)
+                if ff_item is not None:
+                    ff_item.set_value(new_text)
+                self.dirty = True
+                self._update_ui_state()
 
     def _snapshot_all_pages_from_scene(self) -> None:
         if not self.page_layouts:
@@ -3572,8 +4001,57 @@ class PDFriendWindow(QMainWindow):
                 if not mb_crop.is_empty:
                     page.set_cropbox(mb_crop)
 
+        cjk_form_overlays: list[tuple[int, fitz.Rect, str, float, tuple[float, float, float]]] = []
+        for idx, state in enumerate(self.page_states):
+            if not state.form_values:
+                continue
+            page = out_doc.load_page(idx)
+            widgets = list(page.widgets())
+            for w_idx, val in state.form_values.items():
+                if not (0 <= w_idx < len(widgets)):
+                    continue
+                w = widgets[w_idx]
+                if w.field_type in (fitz.PDF_WIDGET_TYPE_CHECKBOX, fitz.PDF_WIDGET_TYPE_RADIOBUTTON):
+                    on_val = w.on_state() or "Yes"
+                    w.field_value = on_val if val else "Off"
+                    w.update()
+                elif w.field_type in (
+                    fitz.PDF_WIDGET_TYPE_TEXT,
+                    fitz.PDF_WIDGET_TYPE_COMBOBOX,
+                    fitz.PDF_WIDGET_TYPE_LISTBOX,
+                ):
+                    sval = str(val or "")
+                    if sval.isascii():
+                        w.field_value = sval
+                        w.update()
+                    else:
+                        w.field_value = ""
+                        w.update()
+                        if sval:
+                            tc = tuple(float(c) for c in (w.text_color or (0.0, 0.0, 0.0)))
+                            if len(tc) != 3:
+                                tc = (0.0, 0.0, 0.0)
+                            fs = float(w.text_fontsize or 0.0)
+                            if fs <= 0:
+                                fs = max(8.0, min(14.0, w.rect.height * 0.68))
+                            cjk_form_overlays.append((idx, fitz.Rect(w.rect), sval, fs, tc))
+
         if hasattr(out_doc, "bake"):
             out_doc.bake()
+
+        for page_idx, w_rect, sval, fs, tc in cjk_form_overlays:
+            page = out_doc.load_page(page_idx)
+            png_bytes, w_pt, h_pt = render_text_to_png_bytes(sval, fs, tc)
+            target_w = min(w_pt, max(1.0, w_rect.width - 2.0))
+            target_h = min(h_pt, max(1.0, w_rect.height - 2.0))
+            y_off = max(0.0, (w_rect.height - target_h) / 2.0)
+            img_rect = fitz.Rect(
+                w_rect.x0 + 2.0,
+                w_rect.y0 + y_off,
+                w_rect.x0 + 2.0 + target_w,
+                w_rect.y0 + y_off + target_h,
+            )
+            page.insert_image(img_rect, stream=png_bytes, keep_proportion=True, overlay=True)
 
         helv_font = fitz.Font("helv")
         for idx, state in enumerate(self.page_states):

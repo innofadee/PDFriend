@@ -62,7 +62,7 @@ jobs:
       - name: Build PDFriend.exe
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --name PDFriend --icon assets/logo.ico --add-data "tessdata;tessdata" pdfriend.py
+          pyinstaller --noconfirm --clean --onefile --windowed --name PDFriend --icon assets/logo.ico --add-data "tessdata;tessdata" --add-data "assets;assets" pdfriend.py
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
