@@ -55,6 +55,8 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDockWidget,
     QDoubleSpinBox,
     QFileDialog,
@@ -76,6 +78,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressDialog,
     QPushButton,
+    QRadioButton,
     QSizePolicy,
     QSpinBox,
     QStatusBar,
@@ -496,6 +499,31 @@ def make_icon(name: str, color: QColor | str, size: int = 18) -> QIcon:
         p.drawLine(QPointF(10.5, 10.5), QPointF(10.5, 16.5))
         p.drawLine(QPointF(13.5, 10.5), QPointF(13.5, 16.5))
 
+    elif name == "text_select":
+        p.drawLine(QPointF(6, 5), QPointF(12, 5))
+        p.drawLine(QPointF(9, 5), QPointF(9, 19))
+        p.drawLine(QPointF(6, 19), QPointF(12, 19))
+        p.drawLine(QPointF(14, 8), QPointF(20, 8))
+        p.drawLine(QPointF(14, 12), QPointF(20, 12))
+        p.drawLine(QPointF(14, 16), QPointF(18, 16))
+
+    elif name == "ocr":
+        p.drawPolyline(QPolygonF([QPointF(4, 8), QPointF(4, 4), QPointF(8, 4)]))
+        p.drawPolyline(QPolygonF([QPointF(16, 4), QPointF(20, 4), QPointF(20, 8)]))
+        p.drawPolyline(QPolygonF([QPointF(4, 16), QPointF(4, 20), QPointF(8, 20)]))
+        p.drawPolyline(QPolygonF([QPointF(16, 20), QPointF(20, 20), QPointF(20, 16)]))
+        p.drawLine(QPointF(5, 12), QPointF(19, 12))
+        p.drawLine(QPointF(9, 9), QPointF(12, 16))
+        p.drawLine(QPointF(15, 9), QPointF(12, 16))
+
+    elif name == "export_md":
+        p.drawRoundedRect(QRectF(4, 4, 16, 16), 2.5, 2.5)
+        p.drawPolyline(QPolygonF([
+            QPointF(7, 15.5), QPointF(7, 8.5), QPointF(10, 12.5), QPointF(13, 8.5), QPointF(13, 15.5)
+        ]))
+        p.drawLine(QPointF(16.5, 8.5), QPointF(16.5, 15.5))
+        p.drawPolyline(QPolygonF([QPointF(14.5, 13.5), QPointF(16.5, 15.5), QPointF(18.5, 13.5)]))
+
     p.end()
     return QIcon(pm)
 
@@ -567,6 +595,154 @@ class UpdateDownloadWorker(QThread):
                 except OSError:
                     pass
             self.downloadFailed.emit(str(exc))
+
+
+def _is_cjk_char(ch: str) -> bool:
+    """Return True if ch is a CJK ideograph or full-width punctuation."""
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x3000 <= code <= 0x303F
+        or 0xFF00 <= code <= 0xFFEF
+        or 0xF900 <= code <= 0xFAFF
+    )
+
+
+def _smart_join_words(words: list[str]) -> str:
+    """Join words with spaces except between adjacent CJK characters."""
+    if not words:
+        return ""
+    parts = [words[0]]
+    for w in words[1:]:
+        if not w:
+            continue
+        prev = parts[-1]
+        if prev and (_is_cjk_char(prev[-1]) or _is_cjk_char(w[0])):
+            parts.append(w)
+        else:
+            parts.append(" " + w)
+    return "".join(parts)
+
+
+def _transform_src_rect_to_display(
+    rect: fitz.Rect,
+    src_rect: fitz.Rect,
+    rotation: int,
+    crop_margins: tuple[float, float, float, float],
+) -> fitz.Rect:
+    """Map a rect from source page display coordinates to rotated & cropped display coordinates."""
+    rx0 = rect.x0 - src_rect.x0
+    ry0 = rect.y0 - src_rect.y0
+    rx1 = rect.x1 - src_rect.x0
+    ry1 = rect.y1 - src_rect.y0
+    w, h = src_rect.width, src_rect.height
+    rot = rotation % 360
+    if rot == 90:
+        dx0, dy0, dx1, dy1 = h - ry1, rx0, h - ry0, rx1
+    elif rot == 180:
+        dx0, dy0, dx1, dy1 = w - rx1, h - ry1, w - rx0, h - ry0
+    elif rot == 270:
+        dx0, dy0, dx1, dy1 = ry0, w - rx1, ry1, w - rx0
+    else:
+        dx0, dy0, dx1, dy1 = rx0, ry0, rx1, ry1
+    l, t, _r, _b = crop_margins
+    return fitz.Rect(dx0 - l, dy0 - t, dx1 - l, dy1 - t)
+
+
+def find_tessdata_dir() -> str | None:
+    """Locate Tesseract tessdata directory via env vars, PyInstaller bundle, PyMuPDF, or common paths."""
+    candidates: list[Path] = []
+    env_td = os.environ.get("TESSDATA_PREFIX")
+    if env_td:
+        candidates.append(Path(env_td))
+        candidates.append(Path(env_td) / "tessdata")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "tessdata")
+    candidates.append(Path(sys.executable).resolve().parent / "tessdata")
+    for cand in candidates:
+        if cand.is_dir() and any(cand.glob("*.traineddata")):
+            return str(cand)
+    try:
+        td = fitz.get_tessdata()
+        if td and Path(td).is_dir():
+            return td
+    except Exception:
+        pass
+    system_candidates = [
+        Path("/run/current-system/sw/share/tessdata"),
+        Path("/usr/share/tesseract-ocr/5/tessdata"),
+        Path("/usr/share/tesseract-ocr/4.00/tessdata"),
+        Path("/usr/share/tesseract-ocr/tessdata"),
+        Path("/usr/share/tessdata"),
+        Path("/opt/homebrew/share/tessdata"),
+        Path("/usr/local/share/tessdata"),
+        Path("C:/Program Files/Tesseract-OCR/tessdata"),
+        Path("C:/Program Files (x86)/Tesseract-OCR/tessdata"),
+    ]
+    for cand in system_candidates:
+        if cand.is_dir() and any(cand.glob("*.traineddata")):
+            return str(cand)
+    return None
+
+
+def list_tess_languages(tessdata_dir: str | None) -> list[str]:
+    """Return available Tesseract language codes in tessdata_dir."""
+    if not tessdata_dir:
+        return []
+    p = Path(tessdata_dir)
+    if not p.is_dir():
+        return []
+    return sorted(f.stem for f in p.glob("*.traineddata") if f.stem != "osd")
+
+
+class OcrWorker(QThread):
+    """Background worker that runs PyMuPDF Tesseract OCR on rendered page PNGs."""
+
+    progress = Signal(int, int, str)
+    page_done = Signal(int, bytes)
+    finished_ok = Signal(int)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        tasks: list[tuple[int, bytes, float, float]],
+        language: str,
+        tessdata: str | None,
+    ):
+        super().__init__()
+        self.tasks = tasks
+        self.language = language
+        self.tessdata = tessdata
+
+    def run(self) -> None:
+        total = len(self.tasks)
+        done = 0
+        try:
+            for page_idx, png_bytes, target_w, target_h in self.tasks:
+                if self.isInterruptionRequested():
+                    break
+                self.progress.emit(done, total, f"正在辨識第 {page_idx + 1} 頁...")
+                pix = fitz.Pixmap(png_bytes)
+                raw_pdf = pix.pdfocr_tobytes(
+                    compress=True,
+                    language=self.language,
+                    tessdata=self.tessdata,
+                )
+                ocr_doc = fitz.open("pdf", raw_pdf)
+                norm_doc = fitz.open()
+                new_page = norm_doc.new_page(width=target_w, height=target_h)
+                new_page.show_pdf_page(new_page.rect, ocr_doc, 0)
+                norm_bytes = norm_doc.tobytes(garbage=3, deflate=True)
+                ocr_doc.close()
+                norm_doc.close()
+                self.page_done.emit(page_idx, norm_bytes)
+                done += 1
+                self.progress.emit(done, total, f"已完成第 {page_idx + 1} 頁")
+            self.finished_ok.emit(done)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 def render_text_to_png_bytes(
@@ -1006,6 +1182,10 @@ class PdfCanvasView(QGraphicsView):
     canvasClicked = Signal(QPointF)
     strokeFinished = Signal(list)
     rectFinished = Signal(QRectF, str)
+    textSelectStarted = Signal(QPointF)
+    textSelectMoved = Signal(QPointF)
+    textSelectFinished = Signal(QPointF)
+    textDoubleClicked = Signal(QPointF)
     resized = Signal()
     viewportChanged = Signal()
     contextMenuRequested = Signal(QPointF, object)
@@ -1020,6 +1200,7 @@ class PdfCanvasView(QGraphicsView):
         self._space_panning = False
         self._middle_panning = False
         self._pan_start = QPointF()
+        self._text_selecting = False
 
         self._drawing_points: list[QPointF] = []
         self._last_draw_viewport_pos: QPointF | None = None
@@ -1105,6 +1286,7 @@ class PdfCanvasView(QGraphicsView):
     def set_place_mode(self, mode: str | None) -> None:
         self._cancel_active_drawing()
         self._cancel_active_rect()
+        self._text_selecting = False
         self.place_mode = mode
         if not self._space_panning:
             self._apply_mode_cursor()
@@ -1112,6 +1294,8 @@ class PdfCanvasView(QGraphicsView):
     def _apply_mode_cursor(self) -> None:
         if self._space_panning or self._middle_panning:
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self.place_mode == "text_select":
+            self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
         elif self.place_mode in ("sign", "date", "text", "check", "cross", "punct", "draw", "whiteout", "highlight", "crop", "pick_color"):
             self.viewport().setCursor(Qt.CursorShape.CrossCursor)
         else:
@@ -1179,6 +1363,10 @@ class PdfCanvasView(QGraphicsView):
         super().keyReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
+        if self.place_mode == "text_select" and event.button() == Qt.MouseButton.LeftButton:
+            self.textDoubleClicked.emit(self._map_to_scene_f(event.position()))
+            event.accept()
+            return
         if self.place_mode is not None and event.button() == Qt.MouseButton.LeftButton:
             self.mousePressEvent(event)
             return
@@ -1200,7 +1388,7 @@ class PdfCanvasView(QGraphicsView):
             event.accept()
             return
 
-        if event.button() == Qt.MouseButton.RightButton and self.place_mode is None:
+        if event.button() == Qt.MouseButton.RightButton and self.place_mode in (None, "text_select"):
             scene_pos = self._map_to_scene_f(event.position())
             self.contextMenuRequested.emit(scene_pos, event.globalPosition().toPoint())
             event.accept()
@@ -1208,6 +1396,11 @@ class PdfCanvasView(QGraphicsView):
 
         if event.button() == Qt.MouseButton.LeftButton:
             scene_pos = self._map_to_scene_f(event.position())
+            if self.place_mode == "text_select":
+                self._text_selecting = True
+                self.textSelectStarted.emit(scene_pos)
+                event.accept()
+                return
             if self.place_mode in ("sign", "date", "text", "check", "cross", "punct", "pick_color"):
                 self.canvasClicked.emit(scene_pos)
                 event.accept()
@@ -1249,6 +1442,11 @@ class PdfCanvasView(QGraphicsView):
             event.accept()
             return
 
+        if self._text_selecting:
+            self.textSelectMoved.emit(self._map_to_scene_f(event.position()))
+            event.accept()
+            return
+
         if self._preview_path_item is not None:
             if not (event.buttons() & Qt.MouseButton.LeftButton):
                 self._finish_drawing(event.position())
@@ -1274,6 +1472,12 @@ class PdfCanvasView(QGraphicsView):
             return
 
         if self._tablet_drawing:
+            event.accept()
+            return
+
+        if self._text_selecting and event.button() == Qt.MouseButton.LeftButton:
+            self._text_selecting = False
+            self.textSelectFinished.emit(self._map_to_scene_f(event.position()))
             event.accept()
             return
 
@@ -1346,6 +1550,15 @@ class PDFriendWindow(QMainWindow):
         self.clipboard_items: list[dict] = []
         self._pick_target_rects: list[RectStampItem] = []
 
+        self._page_words_cache: dict[int, list[tuple[QRectF, str, int, int, int]]] = {}
+        self._text_sel_anchor: tuple[int, int] | None = None
+        self._text_sel_end: tuple[int, int] | None = None
+        self._text_sel_items: list[QGraphicsRectItem] = []
+        self._selected_text: str = ""
+        self._selected_word_rects: list[tuple[int, QRectF]] = []
+        self._ocr_worker: OcrWorker | None = None
+        self._ocr_progress_dlg: QProgressDialog | None = None
+
         self.sign_path: str = default_sign_path()
         self.sign_pixmap: QPixmap | None = QPixmap(self.sign_path) if self.sign_path else None
         self._syncing_controls = False
@@ -1362,6 +1575,10 @@ class PDFriendWindow(QMainWindow):
         self.view.canvasClicked.connect(self._on_canvas_clicked)
         self.view.strokeFinished.connect(self._on_stroke_finished)
         self.view.rectFinished.connect(self._on_rect_finished)
+        self.view.textSelectStarted.connect(self._on_text_select_started)
+        self.view.textSelectMoved.connect(self._on_text_select_moved)
+        self.view.textSelectFinished.connect(self._on_text_select_finished)
+        self.view.textDoubleClicked.connect(self._on_text_double_clicked)
         self.view.resized.connect(self._on_view_resized)
         self.view.viewportChanged.connect(self._on_viewport_changed)
         self.view.contextMenuRequested.connect(self._on_context_menu)
@@ -1606,7 +1823,9 @@ class PDFriendWindow(QMainWindow):
             (self.btn_undo, "undo", False),
             (self.btn_redo, "redo", False),
             (self.btn_auto_crop, "auto_crop", False),
+            (self.btn_ocr, "ocr", False),
             (self.btn_print, "print", False),
+            (self.btn_export_md, "export_md", False),
             (self.btn_save, "save", True),
             (self.btn_theme, "theme_sun" if self._theme == "dark" else "theme_moon", False),
             (self.btn_update, "update", False),
@@ -1625,6 +1844,7 @@ class PDFriendWindow(QMainWindow):
 
         mode_icon_map = {
             None: "select",
+            "text_select": "text_select",
             "sign": "sign",
             "date": "date",
             "text": "text",
@@ -1746,12 +1966,22 @@ class PDFriendWindow(QMainWindow):
         self.btn_auto_crop.clicked.connect(self._auto_crop_all_pages)
         tb_file.addWidget(self.btn_auto_crop)
 
+        self.btn_ocr = QPushButton("OCR")
+        self.btn_ocr.setToolTip("使用 Tesseract OCR 辨識掃描頁面並寫入隱形文字層（支援單頁或全部頁面）")
+        self.btn_ocr.clicked.connect(self._run_ocr_dialog)
+        tb_file.addWidget(self.btn_ocr)
+
         tb_file.addSeparator()
 
         self.btn_print = QPushButton("列印")
         self.btn_print.setToolTip("列印 PDF (Ctrl+P)")
         self.btn_print.clicked.connect(self._print_pdf)
         tb_file.addWidget(self.btn_print)
+
+        self.btn_export_md = QPushButton("匯出 MD")
+        self.btn_export_md.setToolTip("將文件匯出為 Markdown (.md) (Ctrl+Shift+M)")
+        self.btn_export_md.clicked.connect(self._export_markdown)
+        tb_file.addWidget(self.btn_export_md)
 
         self.chk_rasterize = QCheckBox("光柵化")
         self.chk_rasterize.setToolTip("勾選後將整份 PDF 轉為高解析影像再儲存，徹底防擷取與編輯")
@@ -1787,7 +2017,10 @@ class PDFriendWindow(QMainWindow):
 
         self.mode_buttons: dict[str | None, QPushButton] = {}
         mode_groups = [
-            [(None, "選取", "選取 / 移動項目 (Esc)")],
+            [
+                (None, "選取", "選取 / 移動項目 (Esc)"),
+                ("text_select", "選取文字", "選取頁面文字並複製 (V)"),
+            ],
             [
                 ("sign", "簽名", "蓋簽名 (S)"),
                 ("date", "日期", "蓋日期 (D)"),
@@ -2110,6 +2343,7 @@ class PDFriendWindow(QMainWindow):
     def _build_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._prompt_open_pdf)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_flattened_pdf)
+        QShortcut(QKeySequence("Ctrl+Shift+M"), self, activated=self._export_markdown)
         QShortcut(QKeySequence("Ctrl+P"), self, activated=self._print_pdf)
         QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._undo)
         QShortcut(QKeySequence("Ctrl+Y"), self, activated=self._redo)
@@ -2140,6 +2374,7 @@ class PDFriendWindow(QMainWindow):
 
         if not event.modifiers():
             mode_keys = {
+                Qt.Key.Key_V: "text_select",
                 Qt.Key.Key_S: "sign",
                 Qt.Key.Key_D: "date",
                 Qt.Key.Key_T: "text",
@@ -2154,6 +2389,10 @@ class PDFriendWindow(QMainWindow):
                 event.accept()
                 return
             if key == Qt.Key.Key_Escape:
+                if self._current_mode == "text_select" and self._selected_text:
+                    self._clear_text_selection()
+                    event.accept()
+                    return
                 self._set_mode(None)
                 event.accept()
                 return
@@ -2200,12 +2439,15 @@ class PDFriendWindow(QMainWindow):
             QMessageBox.warning(self, "尚未載入簽名圖", "請先點選「簽名圖檔」選擇你的透明簽名 PNG。")
             mode = None
         self._current_mode = mode
+        if mode != "text_select":
+            self._clear_text_selection()
         self.view.set_place_mode(mode)
         for key, btn in self.mode_buttons.items():
             btn.setChecked(key == mode)
         self._refresh_icons()
 
         hints = {
+            "text_select": "文字選取模式：拖曳或雙擊選取頁面文字，Ctrl+C 複製，右鍵可套用螢光筆（按 Esc 清除/結束）",
             "sign": "簽名模式：點擊頁面放置簽名",
             "date": "日期模式：點擊頁面放置日期",
             "text": "文字模式：點擊頁面輸入並放置文字",
@@ -2383,6 +2625,12 @@ class PDFriendWindow(QMainWindow):
         return qimg
 
     def _rebuild_scene_and_thumbs(self, scroll_to: int | None = None) -> None:
+        self._text_sel_items.clear()
+        self._text_sel_anchor = None
+        self._text_sel_end = None
+        self._selected_text = ""
+        self._selected_word_rects.clear()
+        self._page_words_cache.clear()
         self.scene.clear()
         self.page_layouts.clear()
         if not self.page_states:
@@ -3078,6 +3326,12 @@ class PDFriendWindow(QMainWindow):
         self._snapshot_all_pages_from_scene()
 
     def _copy_selected(self) -> None:
+        if self._selected_text and (
+            self._current_mode == "text_select" or not self.scene.selectedItems()
+        ):
+            QApplication.clipboard().setText(self._selected_text)
+            self.statusBar().showMessage(f"已複製選取文字（{len(self._selected_text)} 字元）", 3000)
+            return
         self._snapshot_all_pages_from_scene()
         copied: list[dict] = []
         for item in self.scene.selectedItems():
@@ -3146,6 +3400,24 @@ class PDFriendWindow(QMainWindow):
         self._update_ui_state()
 
     def _on_context_menu(self, scene_pos: QPointF, global_pos) -> None:
+        if self._current_mode == "text_select":
+            menu = QMenu(self)
+            act_copy_txt = menu.addAction("複製文字 (Ctrl+C)") if self._selected_text else None
+            act_hl_txt = menu.addAction("套用螢光筆標記") if self._selected_word_rects else None
+            if act_copy_txt or act_hl_txt:
+                menu.addSeparator()
+            act_sel_page = menu.addAction("選取本頁全部文字")
+            act_clear_sel = menu.addAction("清除選取") if self._selected_text else None
+            chosen = menu.exec(global_pos)
+            if act_copy_txt is not None and chosen == act_copy_txt:
+                self._copy_selected()
+            elif act_hl_txt is not None and chosen == act_hl_txt:
+                self._highlight_selected_text()
+            elif chosen == act_sel_page:
+                self._select_all_text_on_current_page(scene_pos)
+            elif act_clear_sel is not None and chosen == act_clear_sel:
+                self._clear_text_selection()
+            return
         selected = [
             i for i in self.scene.selectedItems()
             if isinstance(i, (SignStampItem, TextStampItem, RectStampItem, DrawStrokeItem))
@@ -3259,7 +3531,9 @@ class PDFriendWindow(QMainWindow):
             self.btn_zoom_in,
             self.btn_zoom_out,
             self.btn_auto_crop,
+            self.btn_ocr,
             self.btn_print,
+            self.btn_export_md,
             self.btn_save,
             self.btn_page_up,
             self.btn_page_down,
@@ -3499,6 +3773,537 @@ class PDFriendWindow(QMainWindow):
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             QMessageBox.critical(self, "儲存失敗", f"儲存過程發生錯誤：\n{exc}")
+
+    # ── Text Selection ──────────────────────────────────────────────────
+
+    def _clear_text_selection(self) -> None:
+        for item in self._text_sel_items:
+            if item.scene() is self.scene:
+                self.scene.removeItem(item)
+        self._text_sel_items.clear()
+        self._text_sel_anchor = None
+        self._text_sel_end = None
+        self._selected_text = ""
+        self._selected_word_rects.clear()
+
+    def _get_page_words(self, page_idx: int) -> list[tuple[QRectF, str, int, int, int]]:
+        if page_idx in self._page_words_cache:
+            return self._page_words_cache[page_idx]
+        if not (0 <= page_idx < len(self.page_states)) or page_idx >= len(self.page_layouts):
+            return []
+        state = self.page_states[page_idx]
+        layout = self.page_layouts[page_idx]
+        src_page = self.source_docs[state.source_doc_idx].load_page(state.source_page_idx)
+        src_rect = src_page.rect
+        page_bounds = fitz.Rect(0.0, 0.0, layout.pdf_rect.width, layout.pdf_rect.height)
+        ox, oy = layout.scene_rect.x(), layout.scene_rect.y()
+
+        entries: list[tuple[float, float, QRectF, str, int, int, int]] = []
+        for x0, y0, x1, y1, word, block_no, line_no, word_no in src_page.get_text("words"):
+            if not word:
+                continue
+            d_rect = _transform_src_rect_to_display(
+                fitz.Rect(x0, y0, x1, y1), src_rect, state.rotation, state.crop_margins
+            )
+            clipped = d_rect & page_bounds
+            if clipped.is_empty or clipped.width <= 0.5 or clipped.height <= 0.5:
+                continue
+            sc_rect = QRectF(
+                ox + clipped.x0 * RENDER_SCALE,
+                oy + clipped.y0 * RENDER_SCALE,
+                clipped.width * RENDER_SCALE,
+                clipped.height * RENDER_SCALE,
+            )
+            entries.append((clipped.y0, clipped.x0, sc_rect, word, block_no, line_no, word_no))
+
+        if state.rotation % 360 != 0:
+            entries.sort(key=lambda e: (round(e[0] / 4.0), e[1]))
+        else:
+            entries.sort(key=lambda e: (e[4], e[5], e[6]))
+
+        result = [(e[2], e[3], e[4], e[5], e[6]) for e in entries]
+        self._page_words_cache[page_idx] = result
+        return result
+
+    def _find_word_at_point(self, scene_pos: QPointF) -> tuple[int, int] | None:
+        if not self.page_layouts:
+            return None
+        page_idx = self._page_idx_at_point(scene_pos)
+        if page_idx is None:
+            best_dist = float("inf")
+            for layout in self.page_layouts:
+                dy = 0.0
+                if scene_pos.y() < layout.scene_rect.top():
+                    dy = layout.scene_rect.top() - scene_pos.y()
+                elif scene_pos.y() > layout.scene_rect.bottom():
+                    dy = scene_pos.y() - layout.scene_rect.bottom()
+                if dy < best_dist:
+                    best_dist = dy
+                    page_idx = layout.page_idx
+        if page_idx is None:
+            return None
+        words = self._get_page_words(page_idx)
+        if not words:
+            return None
+
+        for idx, (rect, *_rest) in enumerate(words):
+            if rect.adjusted(-4.0, -4.0, 4.0, 4.0).contains(scene_pos):
+                return (page_idx, idx)
+
+        best_idx = 0
+        best_score = float("inf")
+        for idx, (rect, *_rest) in enumerate(words):
+            cx = min(max(scene_pos.x(), rect.left()), rect.right())
+            cy = min(max(scene_pos.y(), rect.top()), rect.bottom())
+            score = math.hypot(scene_pos.x() - cx, (scene_pos.y() - cy) * 3.0)
+            if score < best_score:
+                best_score = score
+                best_idx = idx
+        return (page_idx, best_idx)
+
+    def _on_text_select_started(self, scene_pos: QPointF) -> None:
+        self._clear_text_selection()
+        hit = self._find_word_at_point(scene_pos)
+        if hit is None:
+            return
+        self._text_sel_anchor = hit
+        self._text_sel_end = hit
+
+    def _on_text_select_moved(self, scene_pos: QPointF) -> None:
+        if self._text_sel_anchor is None:
+            return
+        hit = self._find_word_at_point(scene_pos)
+        if hit is None or hit == self._text_sel_end:
+            return
+        self._text_sel_end = hit
+        self._update_text_selection()
+
+    def _on_text_select_finished(self, scene_pos: QPointF) -> None:
+        if self._text_sel_anchor is None:
+            return
+        hit = self._find_word_at_point(scene_pos)
+        if hit is not None:
+            self._text_sel_end = hit
+        if self._text_sel_anchor == self._text_sel_end:
+            # Single click without drag clears selection unless user hit a word intentionally
+            if hit is not None:
+                words = self._get_page_words(hit[0])
+                if not words[hit[1]][0].adjusted(-2.0, -2.0, 2.0, 2.0).contains(scene_pos):
+                    self._clear_text_selection()
+                    return
+        self._update_text_selection()
+        if self._selected_text:
+            self.statusBar().showMessage(f"已選取 {len(self._selected_text)} 字元（Ctrl+C 複製）", 4000)
+
+    def _on_text_double_clicked(self, scene_pos: QPointF) -> None:
+        self._clear_text_selection()
+        hit = self._find_word_at_point(scene_pos)
+        if hit is None:
+            return
+        words = self._get_page_words(hit[0])
+        if words[hit[1]][0].adjusted(-6.0, -6.0, 6.0, 6.0).contains(scene_pos):
+            self._text_sel_anchor = hit
+            self._text_sel_end = hit
+            self._update_text_selection()
+
+    def _select_all_text_on_current_page(self, scene_pos: QPointF) -> None:
+        page_idx = self._page_idx_at_point(scene_pos)
+        if page_idx is None:
+            page_idx = self.current_page_idx
+        words = self._get_page_words(page_idx)
+        if not words:
+            self.statusBar().showMessage("此頁面沒有可選取的文字（若是掃描檔請先執行 OCR）", 4000)
+            return
+        self._text_sel_anchor = (page_idx, 0)
+        self._text_sel_end = (page_idx, len(words) - 1)
+        self._update_text_selection()
+
+    def _update_text_selection(self) -> None:
+        for item in self._text_sel_items:
+            if item.scene() is self.scene:
+                self.scene.removeItem(item)
+        self._text_sel_items.clear()
+        self._selected_text = ""
+        self._selected_word_rects.clear()
+
+        if self._text_sel_anchor is None or self._text_sel_end is None:
+            return
+        start = min(self._text_sel_anchor, self._text_sel_end)
+        end = max(self._text_sel_anchor, self._text_sel_end)
+
+        sel_brush = QBrush(QColor(59, 130, 246, 90))
+        sel_pen = QPen(Qt.PenStyle.NoPen)
+        page_texts: list[str] = []
+
+        for p_idx in range(start[0], end[0] + 1):
+            words = self._get_page_words(p_idx)
+            if not words:
+                continue
+            w_start = start[1] if p_idx == start[0] else 0
+            w_end = end[1] if p_idx == end[0] else len(words) - 1
+            if w_start > w_end or w_start >= len(words):
+                continue
+
+            lines_by_key: dict[tuple[int, int], list[tuple[QRectF, str]]] = {}
+            for w_idx in range(w_start, min(w_end + 1, len(words))):
+                rect, word, block_no, line_no, _word_no = words[w_idx]
+                lines_by_key.setdefault((block_no, line_no), []).append((rect, word))
+
+            block_lines: dict[int, list[str]] = {}
+            for (block_no, _line_no), line_words in lines_by_key.items():
+                line_rect = QRectF(line_words[0][0])
+                for r, _w in line_words[1:]:
+                    line_rect = line_rect.united(r)
+                hl = self.scene.addRect(line_rect, sel_pen, sel_brush)
+                hl.setZValue(40)
+                self._text_sel_items.append(hl)
+                self._selected_word_rects.append((p_idx, line_rect))
+                block_lines.setdefault(block_no, []).append(
+                    _smart_join_words([w for _r, w in line_words])
+                )
+
+            blocks_text = ["\n".join(lines) for lines in block_lines.values() if lines]
+            if blocks_text:
+                page_texts.append("\n\n".join(blocks_text))
+
+        self._selected_text = "\n\n".join(page_texts)
+
+    def _highlight_selected_text(self) -> None:
+        if not self._selected_word_rects:
+            return
+        self._push_undo()
+        for page_idx, sc_rect in self._selected_word_rects:
+            layout = self.page_layouts[page_idx]
+            item = RectStampItem(
+                sc_rect.width(),
+                sc_rect.height(),
+                (1.0, 0.92, 0.23),
+                0.38,
+                page_idx,
+                auto_bg=False,
+            )
+            item.setPos(sc_rect.x(), sc_rect.y())
+            item.setZValue(8)
+            item.changed.connect(lambda it_ref=item: self._on_rect_mutated(it_ref))
+            self.scene.addItem(item)
+        self._snapshot_all_pages_from_scene()
+        self._clear_text_selection()
+        self.statusBar().showMessage("已為選取文字套用螢光筆標記", 4000)
+
+    # ── OCR (PyMuPDF + Tesseract) ──────────────────────────────────────
+
+    def _run_ocr_dialog(self) -> None:
+        if not self.page_states:
+            return
+        tessdata_dir = find_tessdata_dir()
+        if tessdata_dir is None:
+            QMessageBox.warning(
+                self,
+                "找不到 Tesseract OCR",
+                "系統未偵測到 Tesseract OCR 或語言包 (tessdata)。\n\n"
+                "請安裝 Tesseract OCR 與所需語言包（例如 eng、chi_tra），\n"
+                "或設定環境變數 TESSDATA_PREFIX 指向 tessdata 資料夾後再試。",
+            )
+            return
+
+        avail_langs = list_tess_languages(tessdata_dir)
+        saved_lang = str(self._settings.value("ocr_language", "")).strip()
+        if not saved_lang:
+            if "chi_tra" in avail_langs and "eng" in avail_langs:
+                saved_lang = "chi_tra+eng"
+            elif "chi_tra" in avail_langs:
+                saved_lang = "chi_tra"
+            elif "eng" in avail_langs:
+                saved_lang = "eng"
+            elif avail_langs:
+                saved_lang = avail_langs[0]
+            else:
+                saved_lang = "eng"
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("執行 OCR 文字辨識")
+        dlg.setMinimumWidth(380)
+        layout = QVBoxLayout(dlg)
+
+        lbl_info = QLabel("為掃描頁面寫入隱形文字層，使頁面可選取文字、匯出 Markdown 與儲存為可搜尋 PDF。")
+        lbl_info.setWordWrap(True)
+        layout.addWidget(lbl_info)
+
+        row_lang = QHBoxLayout()
+        row_lang.addWidget(QLabel("辨識語言："))
+        edit_lang = QLineEdit(saved_lang)
+        edit_lang.setPlaceholderText("例如 chi_tra+eng")
+        row_lang.addWidget(edit_lang)
+        layout.addLayout(row_lang)
+
+        if avail_langs:
+            lbl_avail = QLabel(f"可用語言包：{', '.join(avail_langs[:12])}{' ...' if len(avail_langs) > 12 else ''}")
+            lbl_avail.setWordWrap(True)
+            layout.addWidget(lbl_avail)
+
+        radio_cur = QRadioButton(f"僅目前頁面（第 {self.current_page_idx + 1} 頁）")
+        radio_all = QRadioButton(f"全部頁面（共 {len(self.page_states)} 頁）")
+        if len(self.page_states) == 1:
+            radio_cur.setChecked(True)
+        else:
+            radio_all.setChecked(True)
+        layout.addWidget(radio_cur)
+        layout.addWidget(radio_all)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        layout.addWidget(btns)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        lang = edit_lang.text().strip() or "eng"
+        self._settings.setValue("ocr_language", lang)
+
+        target_indices = [self.current_page_idx] if radio_cur.isChecked() else list(range(len(self.page_states)))
+        ocr_scale = 300.0 / 72.0
+        tasks: list[tuple[int, bytes, float, float]] = []
+        for idx in target_indices:
+            st = self.page_states[idx]
+            pdf_rect = self._get_page_pdf_rect(st)
+            qimg = self._render_state_qimage(st, ocr_scale)
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            qimg.save(buf, "PNG")
+            tasks.append((idx, bytes(buf.data()), pdf_rect.width, pdf_rect.height))
+
+        self._ocr_results: dict[int, bytes] = {}
+        progress_dlg = QProgressDialog("正在初始化 OCR...", "取消", 0, len(tasks), self)
+        progress_dlg.setWindowTitle("OCR 文字辨識中")
+        progress_dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        progress_dlg.setMinimumDuration(0)
+        progress_dlg.setValue(0)
+        self._ocr_progress_dlg = progress_dlg
+
+        worker = OcrWorker(tasks, lang, tessdata_dir)
+        self._ocr_worker = worker
+        progress_dlg.canceled.connect(worker.requestInterruption)
+        worker.progress.connect(self._on_ocr_progress)
+        worker.page_done.connect(self._on_ocr_page_done)
+        worker.finished_ok.connect(self._on_ocr_finished)
+        worker.failed.connect(self._on_ocr_failed)
+        worker.start()
+
+    def _on_ocr_progress(self, done: int, total: int, msg: str) -> None:
+        if self._ocr_progress_dlg is not None:
+            self._ocr_progress_dlg.setMaximum(max(1, total))
+            self._ocr_progress_dlg.setValue(done)
+            self._ocr_progress_dlg.setLabelText(msg)
+
+    def _on_ocr_page_done(self, page_idx: int, norm_pdf_bytes: bytes) -> None:
+        self._ocr_results[page_idx] = norm_pdf_bytes
+
+    def _on_ocr_finished(self, count: int) -> None:
+        if self._ocr_progress_dlg is not None:
+            self._ocr_progress_dlg.close()
+            self._ocr_progress_dlg = None
+        results = getattr(self, "_ocr_results", {})
+        if not results:
+            self.statusBar().showMessage("OCR 已取消", 4000)
+            return
+
+        self._push_undo()
+        for page_idx, norm_bytes in results.items():
+            if not (0 <= page_idx < len(self.page_states)):
+                continue
+            ocr_doc = fitz.open("pdf", norm_bytes)
+            new_doc_idx = len(self.source_docs)
+            self.source_docs.append(ocr_doc)
+            st = self.page_states[page_idx]
+            st.source_doc_idx = new_doc_idx
+            st.source_page_idx = 0
+            st.rotation = 0
+            st.crop_margins = (0.0, 0.0, 0.0, 0.0)
+
+        self.dirty = True
+        self._rebuild_scene_and_thumbs(scroll_to=self.current_page_idx)
+        self._update_ui_state()
+        self.statusBar().showMessage(f"OCR 完成：已為 {len(results)} 頁寫入隱形文字層", 6000)
+        QMessageBox.information(
+            self,
+            "OCR 完成",
+            f"已成功為 {len(results)} 頁寫入可搜尋文字層。\n現在可使用「選取文字」、「匯出 MD」或「儲存壓平 PDF」。",
+        )
+
+    def _on_ocr_failed(self, err: str) -> None:
+        if self._ocr_progress_dlg is not None:
+            self._ocr_progress_dlg.close()
+            self._ocr_progress_dlg = None
+        QMessageBox.critical(self, "OCR 失敗", f"執行 Tesseract OCR 時發生錯誤：\n{err}")
+
+    # ── Export to Markdown ─────────────────────────────────────────────
+
+    @staticmethod
+    def _estimate_body_font_size(doc: fitz.Document) -> float:
+        size_weights: dict[float, int] = {}
+        for page in doc:
+            info = page.get_text("dict")
+            for block in info.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        txt = span.get("text", "").strip()
+                        if not txt:
+                            continue
+                        sz = round(float(span.get("size", 11.0)), 1)
+                        size_weights[sz] = size_weights.get(sz, 0) + len(txt)
+        if not size_weights:
+            return 11.0
+        return max(size_weights.items(), key=lambda kv: kv[1])[0]
+
+    @staticmethod
+    def _format_table_markdown(table_data: list[list[str | None]]) -> str:
+        if not table_data:
+            return ""
+        col_count = max(len(row) for row in table_data)
+        if col_count == 0:
+            return ""
+        lines: list[str] = []
+        for r_idx, row in enumerate(table_data):
+            cells = []
+            for c_idx in range(col_count):
+                val = row[c_idx] if c_idx < len(row) and row[c_idx] is not None else ""
+                cells.append(" ".join(str(val).splitlines()).replace("|", "\\|").strip())
+            lines.append("| " + " | ".join(cells) + " |")
+            if r_idx == 0:
+                lines.append("| " + " | ".join(["---"] * col_count) + " |")
+        return "\n".join(lines)
+
+    def _page_to_markdown(self, page: fitz.Page, body_size: float) -> str:
+        table_entries: list[tuple[float, fitz.Rect, str]] = []
+        try:
+            tabs = page.find_tables()
+            for tab in tabs.tables:
+                md_tab = self._format_table_markdown(tab.extract())
+                if md_tab:
+                    rect = fitz.Rect(tab.bbox)
+                    table_entries.append((rect.y0, rect, md_tab))
+        except Exception:
+            pass
+
+        table_rects = [t[1] for t in table_entries]
+        items: list[tuple[float, str]] = [(y0, md) for y0, _r, md in table_entries]
+
+        info = page.get_text("dict", sort=True)
+        for block in info.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            b_rect = fitz.Rect(block["bbox"])
+            b_center = fitz.Point((b_rect.x0 + b_rect.x1) / 2.0, (b_rect.y0 + b_rect.y1) / 2.0)
+            if any(tr.contains(b_center) for tr in table_rects):
+                continue
+
+            para_words: list[str] = []
+            block_chunks: list[str] = []
+
+            def flush_para() -> None:
+                if para_words:
+                    block_chunks.append(_smart_join_words(para_words))
+                    para_words.clear()
+
+            for line in block.get("lines", []):
+                spans = line.get("spans", [])
+                line_parts: list[str] = []
+                weighted_size = 0.0
+                total_chars = 0
+                bold_chars = 0
+                for sp in spans:
+                    txt = sp.get("text", "")
+                    if not txt:
+                        continue
+                    stripped = txt.strip()
+                    if stripped:
+                        n = len(stripped)
+                        weighted_size += float(sp.get("size", body_size)) * n
+                        total_chars += n
+                        if int(sp.get("flags", 0)) & 16:
+                            bold_chars += n
+                    line_parts.append(txt)
+
+                line_text = "".join(line_parts).strip()
+                if not line_text:
+                    continue
+
+                avg_size = (weighted_size / total_chars) if total_chars else body_size
+                is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.7
+
+                if avg_size >= body_size * 1.55:
+                    flush_para()
+                    block_chunks.append(f"# {line_text}")
+                elif avg_size >= body_size * 1.30:
+                    flush_para()
+                    block_chunks.append(f"## {line_text}")
+                elif avg_size >= body_size * 1.14 and len(line_text) <= 80:
+                    flush_para()
+                    block_chunks.append(f"### {line_text}")
+                elif re.match(r"^[•●◦▪▫◆▸▹\-]\s+", line_text):
+                    flush_para()
+                    cleaned = re.sub(r"^[•●◦▪▫◆▸▹\-]\s+", "- ", line_text)
+                    block_chunks.append(cleaned)
+                else:
+                    if is_bold and len(line_text) <= 60 and not para_words:
+                        para_words.append(f"**{line_text}**")
+                    else:
+                        para_words.append(line_text)
+
+            flush_para()
+            if block_chunks:
+                items.append((b_rect.y0, "\n".join(block_chunks)))
+
+        items.sort(key=lambda pair: pair[0])
+        return "\n\n".join(text for _y, text in items if text.strip())
+
+    def _export_markdown(self) -> None:
+        if not self.page_states or self.pdf_path is None:
+            return
+        default_out = self.pdf_path.with_suffix(".md")
+        out_path_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "匯出 Markdown",
+            str(default_out),
+            "Markdown Files (*.md)",
+        )
+        if not out_path_str:
+            return
+
+        out_path = Path(out_path_str)
+        if out_path.suffix.lower() != ".md":
+            out_path = out_path.with_suffix(".md")
+
+        try:
+            out_doc = self._build_output_document()
+            try:
+                body_size = self._estimate_body_font_size(out_doc)
+                pages_md: list[str] = []
+                for pno in range(out_doc.page_count):
+                    page_md = self._page_to_markdown(out_doc.load_page(pno), body_size)
+                    if page_md:
+                        pages_md.append(page_md)
+            finally:
+                out_doc.close()
+
+            md_content = "\n\n---\n\n".join(pages_md) + ("\n" if pages_md else "")
+            out_path.write_text(md_content, encoding="utf-8")
+
+            if not pages_md:
+                self.statusBar().showMessage(f"已匯出空白 Markdown（若為掃描檔請先執行 OCR）：{out_path}", 8000)
+                QMessageBox.information(
+                    self,
+                    "匯出完成",
+                    f"已匯出至：\n{out_path}\n\n（未偵測到文字內容，若是掃描 PDF 請先執行 OCR。）",
+                )
+            else:
+                self.statusBar().showMessage(f"已匯出 Markdown：{out_path}", 8000)
+                QMessageBox.information(self, "匯出成功", f"已將文件匯出為 Markdown：\n{out_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "匯出失敗", f"匯出 Markdown 發生錯誤：\n{exc}")
 
 
 def main() -> int:

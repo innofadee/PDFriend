@@ -8,7 +8,9 @@ A lightweight desktop GUI tool built with PySide6 and PyMuPDF to sign, write, st
 - **Freehand Pen (`P`)**: Smooth cubic-Bezier vector handwriting with mouse and tablet support, adjustable stroke width and color.
 - **Whiteout, Highlight & Crop**: Smart whiteout (`W`) with local background color sampling/eyedropper, highlight (`H`), manual crop (`X`), and automatic black-border cropping for scanned pages.
 - **Page Management**: Page thumbnail dock with page reordering (`Alt+Up` / `Alt+Down`), page swapping, 90° rotation, deletion, and inserting additional PDFs.
-- **Editing & Export**: Undo/redo (`Ctrl+Z` / `Ctrl+Y`), copy/paste (`Ctrl+C` / `Ctrl+V`), printing (`Ctrl+P`), and flattened PDF export (`Ctrl+S`) with optional full-page rasterization.
+- **Text Selection (`V`)**: Select and copy PDF text (including CJK), or highlight selected text directly on the page.
+- **Tesseract OCR**: Recognize scanned pages via PyMuPDF's built-in Tesseract integration and embed an invisible searchable text layer (Windows release bundles `eng` + `chi_tra` `tessdata`; Linux/macOS uses system `tessdata` or `TESSDATA_PREFIX`).
+- **Editing & Export**: Undo/redo (`Ctrl+Z` / `Ctrl+Y`), copy/paste (`Ctrl+C` / `Ctrl+V`), printing (`Ctrl+P`), Export to Markdown (`Ctrl+Shift+M`), and flattened PDF export (`Ctrl+S`) with optional full-page rasterization.
 
 ## Requirements
 
