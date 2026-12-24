@@ -88,7 +88,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 GITHUB_REPO = "innofadee/PDFriend"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -653,20 +653,32 @@ class UpdateDownloadWorker(QThread):
             self.downloadFailed.emit(str(exc))
 
 
-def _is_cjk_char(ch: str) -> bool:
-    """Return True if ch is a CJK ideograph or full-width punctuation."""
+def _is_cjk_ideograph(ch: str) -> bool:
+    """Return True if ch is a CJK ideograph."""
     code = ord(ch)
     return (
         0x4E00 <= code <= 0x9FFF
         or 0x3400 <= code <= 0x4DBF
-        or 0x3000 <= code <= 0x303F
-        or 0xFF00 <= code <= 0xFFEF
         or 0xF900 <= code <= 0xFAFF
     )
 
 
-def _smart_join_words(words: list[str]) -> str:
-    """Join words with spaces except between adjacent CJK characters."""
+def _is_cjk_char(ch: str) -> bool:
+    """Return True if ch is a CJK ideograph or full-width punctuation."""
+    code = ord(ch)
+    return (
+        _is_cjk_ideograph(ch)
+        or 0x3000 <= code <= 0x303F
+        or 0xFF00 <= code <= 0xFFEF
+    )
+
+
+_NO_SPACE_AFTER = set("([{（「【『《〈")
+_NO_SPACE_BEFORE = set(")]}.,;:!?）」】』》〉、。，；：！？")
+
+
+def _smart_join_words(words: list[str], dehyphenate: bool = False) -> str:
+    """Join words with spaces except between adjacent CJK characters or tight punctuation."""
     if not words:
         return ""
     parts = [words[0]]
@@ -674,11 +686,426 @@ def _smart_join_words(words: list[str]) -> str:
         if not w:
             continue
         prev = parts[-1]
-        if prev and (_is_cjk_char(prev[-1]) or _is_cjk_char(w[0])):
+        if (
+            dehyphenate
+            and len(prev) >= 2
+            and prev.endswith("-")
+            and prev[-2].isalpha()
+            and w[0].islower()
+        ):
+            parts[-1] = prev[:-1] + w
+        elif prev and (
+            _is_cjk_char(prev[-1])
+            or _is_cjk_char(w[0])
+            or prev[-1] in _NO_SPACE_AFTER
+            or w[0] in _NO_SPACE_BEFORE
+        ):
             parts.append(w)
         else:
             parts.append(" " + w)
     return "".join(parts)
+
+
+_BRACKET_PAIRS: dict[str, tuple[str, str, str]] = {
+    # opener -> (group_name, half_open, half_close) or full-width handled by group
+    "(": ("paren", "(", ")"),
+    "（": ("paren", "（", "）"),
+    "[": ("square", "[", "]"),
+    "［": ("square", "［", "］"),
+    "【": ("lenticular", "【", "】"),
+    "{": ("curly", "{", "}"),
+    "｛": ("curly", "｛", "｝"),
+}
+_CLOSER_TO_GROUP: dict[str, str] = {
+    ")": "paren",
+    "）": "paren",
+    "]": "square",
+    "］": "square",
+    "】": "lenticular",
+    "}": "curly",
+    "｝": "curly",
+}
+_GROUP_FULL: dict[str, tuple[str, str]] = {
+    "paren": ("（", "）"),
+    "square": ("［", "］"),
+    "lenticular": ("【", "】"),
+    "curly": ("｛", "｝"),
+}
+_GROUP_HALF: dict[str, tuple[str, str]] = {
+    "paren": ("(", ")"),
+    "square": ("[", "]"),
+    "lenticular": ("【", "】"),
+    "curly": ("{", "}"),
+}
+
+
+def _normalize_brackets(text: str) -> str:
+    """Fix mismatched half/full-width bracket pairs and clean inner/outer spacing."""
+    # Strip spaces immediately inside common brackets
+    text = re.sub(r"([(\[（［【「『《〈])\s+", r"\1", text)
+    text = re.sub(r"\s+([)\]）］】」』》〉])", r"\1", text)
+
+    chars = list(text)
+    n = len(chars)
+    stack: list[tuple[int, str]] = []  # (index, group_name)
+
+    for i, ch in enumerate(chars):
+        if ch in _BRACKET_PAIRS:
+            grp = _BRACKET_PAIRS[ch][0]
+            stack.append((i, grp))
+        elif ch in _CLOSER_TO_GROUP:
+            grp = _CLOSER_TO_GROUP[ch]
+            # Find matching opener on stack (allow square <-> lenticular mismatch)
+            match_pos = -1
+            for s_idx in range(len(stack) - 1, -1, -1):
+                s_grp = stack[s_idx][1]
+                if s_grp == grp or {s_grp, grp} == {"square", "lenticular"}:
+                    match_pos = s_idx
+                    break
+            if match_pos == -1:
+                continue
+
+            open_idx, open_grp = stack[match_pos]
+            del stack[match_pos:]
+
+            # Preserve Markdown links [text](url)
+            if open_grp == "square" and i + 1 < n and chars[i + 1] == "(":
+                continue
+            if open_grp == "paren" and open_idx > 0 and chars[open_idx - 1] == "]":
+                continue
+
+            effective_grp = "lenticular" if (open_grp == "lenticular" or grp == "lenticular") else open_grp
+            if effective_grp == "lenticular":
+                open_ch, close_ch = _GROUP_FULL["lenticular"]
+            else:
+                inner = "".join(chars[open_idx + 1 : i])
+                has_cjk_inner = any(_is_cjk_ideograph(c) for c in inner)
+                left_cjk = open_idx > 0 and _is_cjk_ideograph(chars[open_idx - 1])
+                right_cjk = i + 1 < n and _is_cjk_ideograph(chars[i + 1])
+                if has_cjk_inner or left_cjk or right_cjk:
+                    open_ch, close_ch = _GROUP_FULL[effective_grp]
+                else:
+                    open_ch, close_ch = _GROUP_HALF[effective_grp]
+
+            chars[open_idx] = open_ch
+            chars[i] = close_ch
+
+    res = "".join(chars)
+    # Remove spaces between CJK/full-width punctuation and full-width brackets
+    res = re.sub(r"([\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])\s+([（［【「『《〈])", r"\1\2", res)
+    res = re.sub(r"([）］】」』》〉])\s+([\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])", r"\1\2", res)
+    return res
+
+
+def _normalize_colons(text: str) -> str:
+    """Normalize half/full-width colons and spacing around them while preserving URLs and times."""
+    # Fix OCR full-width colons in URLs first, then protect URLs
+    text = re.sub(r"(?i)\b(https?|ftp)：//", r"\1://", text)
+    text = re.sub(r"(?i)\b(mailto)：", r"\1:", text)
+
+    urls: list[str] = []
+
+    def _stash_url(m: re.Match[str]) -> str:
+        urls.append(m.group(0))
+        return f"\x00URL{len(urls) - 1}\x00"
+
+    text = re.sub(r"(?i)\b(?:https?|ftp)://\S+|\bmailto:\S+", _stash_url, text)
+
+    # Fix OCR full-width colons between digits (e.g. 10：30 -> 10:30)
+    text = re.sub(r"(?<=\d)：(?=\d)", ":", text)
+    # Remove spaces before colons (unless preceded by list marker '-')
+    text = re.sub(r"(?<=[^\s\-])[ \t]+([:：])", r"\1", text)
+
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in (":", "："):
+            # Keep digit:digit (time/ratio) and Windows drive path (C:\)
+            prev_ch = text[i - 1] if i > 0 else ""
+            next_ch = text[i + 1] if i + 1 < n else ""
+            if prev_ch.isdigit() and next_ch.isdigit():
+                out.append(":")
+                i += 1
+                continue
+            if i == 1 and prev_ch.isalpha() and next_ch == "\\":
+                out.append(":")
+                i += 1
+                continue
+
+            # Peek past spaces after colon
+            j = i + 1
+            while j < n and text[j] in (" ", "\t"):
+                j += 1
+            after_ch = text[j] if j < n else ""
+
+            if (prev_ch and _is_cjk_char(prev_ch)) or (after_ch and _is_cjk_ideograph(after_ch)):
+                out.append("：")
+                i = j  # drop spaces immediately after full-width colon
+                continue
+            else:
+                out.append(":")
+                if after_ch and (after_ch.isalnum() or after_ch in "([\"'“‘"):
+                    out.append(" ")
+                    i = j
+                    continue
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+
+    res = "".join(out)
+    for idx, url in enumerate(urls):
+        res = res.replace(f"\x00URL{idx}\x00", url)
+    return res
+
+
+def _normalize_markdown_text(text: str) -> str:
+    """Clean PDF/OCR artifacts, normalize brackets and colons, and collapse excess whitespace."""
+    if not text:
+        return ""
+    text = text.replace("\u200b", "").replace("\ufeff", "").replace("\xad", "")
+    text = text.replace("\xa0", " ").replace("\u3000", " ")
+    text = re.sub(r"[ \t]+", " ", text).strip()
+
+    code_spans: list[str] = []
+
+    def _stash_code(m: re.Match[str]) -> str:
+        code_spans.append(m.group(0))
+        return f"\x00CODE{len(code_spans) - 1}\x00"
+
+    text = re.sub(r"`[^`]+`", _stash_code, text)
+    text = _normalize_brackets(text)
+    text = _normalize_colons(text)
+    for idx, code in enumerate(code_spans):
+        text = text.replace(f"\x00CODE{idx}\x00", code)
+    text = re.sub(r"[ \t]+", " ", text).strip()
+    return text
+
+
+_MONO_FONT_HINTS = (
+    "mono",
+    "courier",
+    "consolas",
+    "menlo",
+    "fira",
+    "source code",
+    "jetbrains",
+    "inconsolata",
+)
+
+
+def _is_valid_markdown_table(table_data: list[list[str | None]]) -> bool:
+    """Reject 1-column boxed text or overly sparse layout grids from table extraction."""
+    if not table_data or len(table_data) < 2:
+        return False
+    col_count = max(len(row) for row in table_data)
+    if col_count < 2:
+        return False
+    total_cells = len(table_data) * col_count
+    non_empty = sum(
+        1
+        for row in table_data
+        for cell in row
+        if cell is not None and str(cell).strip()
+    )
+    if non_empty < 2:
+        return False
+    return (non_empty / total_cells) >= 0.25
+
+
+def _format_line_spans(
+    spans: list[dict],
+    body_size: float,
+) -> tuple[str, str, float, bool]:
+    """Extract plain text, inline-styled Markdown text, weighted size, and bold flag from line spans."""
+    raw_parts: list[str] = []
+    runs: list[tuple[str, bool, bool, bool]] = []  # (text, bold, italic, mono)
+    weighted_size = 0.0
+    total_chars = 0
+    bold_chars = 0
+
+    for sp in spans:
+        txt = sp.get("text", "")
+        if not txt:
+            continue
+        raw_parts.append(txt)
+        flags = int(sp.get("flags", 0))
+        font_name = str(sp.get("font", "")).lower()
+        is_bold = bool(flags & 16)
+        is_italic = bool(flags & 2)
+        is_mono = bool(flags & 8) or any(h in font_name for h in _MONO_FONT_HINTS)
+
+        stripped = txt.strip()
+        if stripped:
+            n = len(stripped)
+            weighted_size += float(sp.get("size", body_size)) * n
+            total_chars += n
+            if is_bold:
+                bold_chars += n
+
+        style = (is_bold, is_italic, is_mono)
+        if runs and runs[-1][1:] == style:
+            runs[-1] = (runs[-1][0] + txt, *style)
+        else:
+            runs.append((txt, *style))
+
+    raw_plain = _normalize_markdown_text("".join(raw_parts))
+    avg_size = (weighted_size / total_chars) if total_chars else body_size
+    line_is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.7
+
+    styled_parts: list[str] = []
+    for txt, is_bold, is_italic, is_mono in runs:
+        if not txt:
+            continue
+        if not txt.strip() or not any(ch.isalnum() for ch in txt):
+            styled_parts.append(txt)
+            continue
+        lead_len = len(txt) - len(txt.lstrip())
+        trail_len = len(txt) - len(txt.rstrip())
+        lead = txt[:lead_len]
+        trail = txt[len(txt) - trail_len :] if trail_len else ""
+        core = txt[lead_len : len(txt) - trail_len if trail_len else len(txt)]
+
+        if is_mono and "`" not in core:
+            core = f"`{core}`"
+        elif is_bold and is_italic:
+            core = f"***{core}***"
+        elif is_bold:
+            core = f"**{core}**"
+        elif is_italic:
+            core = f"*{core}*"
+        styled_parts.append(f"{lead}{core}{trail}")
+
+    styled_text = _normalize_markdown_text("".join(styled_parts))
+    return raw_plain, styled_text, avg_size, line_is_bold
+
+
+def _sort_blocks_reading_order(
+    items: list[tuple[tuple[float, float, float, float], str]],
+    page_width: float,
+) -> list[tuple[tuple[float, float, float, float], str]]:
+    """Order extracted blocks/tables, handling 2-column layouts when detected."""
+    if len(items) < 4 or page_width <= 0:
+        return sorted(items, key=lambda it: (it[0][1], it[0][0]))
+
+    best_split: float | None = None
+    best_score = -1
+    tol = page_width * 0.02
+
+    for frac in (0.45, 0.48, 0.50, 0.52, 0.55):
+        x_split = page_width * frac
+        left = [it for it in items if it[0][2] <= x_split + tol]
+        right = [it for it in items if it[0][0] >= x_split - tol]
+        spanning = [it for it in items if it[0][2] > x_split + tol and it[0][0] < x_split - tol]
+        if len(left) >= 2 and len(right) >= 2 and len(spanning) <= max(2, len(items) // 3):
+            # Ensure left and right columns actually overlap vertically
+            l_top = min(it[0][1] for it in left)
+            l_bot = max(it[0][3] for it in left)
+            r_top = min(it[0][1] for it in right)
+            r_bot = max(it[0][3] for it in right)
+            if min(l_bot, r_bot) > max(l_top, r_top):
+                score = len(left) + len(right) - len(spanning) * 2
+                if score > best_score:
+                    best_score = score
+                    best_split = x_split
+
+    if best_split is None:
+        return sorted(items, key=lambda it: (it[0][1], it[0][0]))
+
+    left = [it for it in items if it[0][2] <= best_split + tol]
+    right = [it for it in items if it[0][0] >= best_split - tol]
+    spanning = sorted(
+        [it for it in items if it[0][2] > best_split + tol and it[0][0] < best_split - tol],
+        key=lambda it: (it[0][1], it[0][0]),
+    )
+
+    ordered: list[tuple[tuple[float, float, float, float], str]] = []
+    prev_y = -float("inf")
+    for sp in spanning:
+        sp_y = sp[0][1]
+        band_left = sorted([it for it in left if prev_y <= it[0][1] < sp_y], key=lambda it: (it[0][1], it[0][0]))
+        band_right = sorted([it for it in right if prev_y <= it[0][1] < sp_y], key=lambda it: (it[0][1], it[0][0]))
+        ordered.extend(band_left)
+        ordered.extend(band_right)
+        ordered.append(sp)
+        prev_y = sp[0][3]
+
+    tail_left = sorted([it for it in left if it[0][1] >= prev_y], key=lambda it: (it[0][1], it[0][0]))
+    tail_right = sorted([it for it in right if it[0][1] >= prev_y], key=lambda it: (it[0][1], it[0][0]))
+    ordered.extend(tail_left)
+    ordered.extend(tail_right)
+    return ordered
+
+
+_PAGE_NUM_RE = re.compile(
+    r"^(?:"
+    r"\d{1,4}"
+    r"|[-–—]\s*\d{1,4}\s*[-–—]"
+    r"|(?:page|p\.?)\s*\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?"
+    r"|第\s*\d{1,4}\s*頁(?:\s*[（(]\s*共\s*\d{1,4}\s*頁\s*[）)])?"
+    r"|\d{1,4}\s*/\s*\d{1,4}"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _strip_headers_footers(
+    pages_items: list[list[tuple[tuple[float, float, float, float], str]]],
+    page_heights: list[float],
+) -> list[list[tuple[tuple[float, float, float, float], str]]]:
+    """Remove isolated page numbers and repeated running headers/footers across pages."""
+    if not pages_items:
+        return pages_items
+
+    def _sig(text: str) -> str:
+        return re.sub(r"\d+", "#", text.strip())
+
+    top_counts: dict[str, int] = {}
+    bot_counts: dict[str, int] = {}
+    num_pages = len(pages_items)
+
+    if num_pages >= 2:
+        for items, h in zip(pages_items, page_heights):
+            if h <= 0:
+                continue
+            seen_top: set[str] = set()
+            seen_bot: set[str] = set()
+            for bbox, txt in items:
+                clean = txt.strip()
+                if not clean or len(clean) > 100:
+                    continue
+                if bbox[3] <= h * 0.12:
+                    seen_top.add(_sig(clean))
+                elif bbox[1] >= h * 0.88:
+                    seen_bot.add(_sig(clean))
+            for s in seen_top:
+                top_counts[s] = top_counts.get(s, 0) + 1
+            for s in seen_bot:
+                bot_counts[s] = bot_counts.get(s, 0) + 1
+
+    min_repeat = max(2, num_pages // 2)
+    repeated_top = {s for s, c in top_counts.items() if c >= min_repeat}
+    repeated_bot = {s for s, c in bot_counts.items() if c >= min_repeat}
+
+    cleaned_pages: list[list[tuple[tuple[float, float, float, float], str]]] = []
+    for items, h in zip(pages_items, page_heights):
+        kept: list[tuple[tuple[float, float, float, float], str]] = []
+        for bbox, txt in items:
+            clean = txt.strip()
+            if h > 0:
+                in_top = bbox[3] <= h * 0.12
+                in_bot = bbox[1] >= h * 0.88
+                if (in_top or in_bot) and _PAGE_NUM_RE.match(clean):
+                    continue
+                if in_top and _sig(clean) in repeated_top:
+                    continue
+                if in_bot and _sig(clean) in repeated_bot:
+                    continue
+            kept.append((bbox, txt))
+        cleaned_pages.append(kept)
+    return cleaned_pages
 
 
 def _transform_src_rect_to_display(
@@ -4648,26 +5075,38 @@ class PDFriendWindow(QMainWindow):
             cells = []
             for c_idx in range(col_count):
                 val = row[c_idx] if c_idx < len(row) and row[c_idx] is not None else ""
-                cells.append(" ".join(str(val).splitlines()).replace("|", "\\|").strip())
+                cell_text = _normalize_markdown_text(" ".join(str(val).splitlines()))
+                cells.append(cell_text.replace("|", "\\|").strip())
             lines.append("| " + " | ".join(cells) + " |")
             if r_idx == 0:
                 lines.append("| " + " | ".join(["---"] * col_count) + " |")
         return "\n".join(lines)
 
-    def _page_to_markdown(self, page: fitz.Page, body_size: float) -> str:
-        table_entries: list[tuple[float, fitz.Rect, str]] = []
+    def _page_to_markdown_items(
+        self, page: fitz.Page, body_size: float
+    ) -> list[tuple[tuple[float, float, float, float], str]]:
+        table_entries: list[tuple[tuple[float, float, float, float], fitz.Rect, str]] = []
         try:
             tabs = page.find_tables()
             for tab in tabs.tables:
-                md_tab = self._format_table_markdown(tab.extract())
+                extracted = tab.extract()
+                if not _is_valid_markdown_table(extracted):
+                    continue
+                md_tab = self._format_table_markdown(extracted)
                 if md_tab:
                     rect = fitz.Rect(tab.bbox)
-                    table_entries.append((rect.y0, rect, md_tab))
+                    table_entries.append(((rect.x0, rect.y0, rect.x1, rect.y1), rect, md_tab))
         except Exception:
             pass
 
         table_rects = [t[1] for t in table_entries]
-        items: list[tuple[float, str]] = [(y0, md) for y0, _r, md in table_entries]
+        items: list[tuple[tuple[float, float, float, float], str]] = [
+            (bbox, md) for bbox, _r, md in table_entries
+        ]
+
+        bullet_re = re.compile(r"^[•●◦▪▫◆▸▹·○■□✓✔➢➤\-\*]\s+")
+        ordered_re = re.compile(r"^(\d{1,3})[.)]\s+")
+        kv_re = re.compile(r"^[^:：\n]{1,28}[:：]\s*\S")
 
         info = page.get_text("dict", sort=True)
         for block in info.get("blocks", []):
@@ -4683,60 +5122,67 @@ class PDFriendWindow(QMainWindow):
 
             def flush_para() -> None:
                 if para_words:
-                    block_chunks.append(_smart_join_words(para_words))
+                    joined = _normalize_markdown_text(
+                        _smart_join_words(para_words, dehyphenate=True)
+                    )
+                    if joined:
+                        block_chunks.append(joined)
                     para_words.clear()
+
+            def append_heading(prefix: str, text: str) -> None:
+                flush_para()
+                if block_chunks and block_chunks[-1].startswith(prefix):
+                    prev_body = block_chunks[-1][len(prefix) :]
+                    merged = _normalize_markdown_text(
+                        _smart_join_words([prev_body, text], dehyphenate=True)
+                    )
+                    block_chunks[-1] = f"{prefix}{merged}"
+                else:
+                    block_chunks.append(f"{prefix}{text}")
 
             for line in block.get("lines", []):
                 spans = line.get("spans", [])
-                line_parts: list[str] = []
-                weighted_size = 0.0
-                total_chars = 0
-                bold_chars = 0
-                for sp in spans:
-                    txt = sp.get("text", "")
-                    if not txt:
-                        continue
-                    stripped = txt.strip()
-                    if stripped:
-                        n = len(stripped)
-                        weighted_size += float(sp.get("size", body_size)) * n
-                        total_chars += n
-                        if int(sp.get("flags", 0)) & 16:
-                            bold_chars += n
-                    line_parts.append(txt)
-
-                line_text = "".join(line_parts).strip()
-                if not line_text:
+                raw_plain, styled_text, avg_size, _is_bold = _format_line_spans(
+                    spans, body_size
+                )
+                if not raw_plain:
                     continue
 
-                avg_size = (weighted_size / total_chars) if total_chars else body_size
-                is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.7
-
                 if avg_size >= body_size * 1.55:
-                    flush_para()
-                    block_chunks.append(f"# {line_text}")
+                    append_heading("# ", raw_plain)
                 elif avg_size >= body_size * 1.30:
+                    append_heading("## ", raw_plain)
+                elif avg_size >= body_size * 1.14 and len(raw_plain) <= 80:
+                    append_heading("### ", raw_plain)
+                elif bullet_re.match(raw_plain):
                     flush_para()
-                    block_chunks.append(f"## {line_text}")
-                elif avg_size >= body_size * 1.14 and len(line_text) <= 80:
+                    cleaned = bullet_re.sub("- ", styled_text)
+                    block_chunks.append(_normalize_markdown_text(cleaned))
+                elif ordered_re.match(raw_plain):
                     flush_para()
-                    block_chunks.append(f"### {line_text}")
-                elif re.match(r"^[•●◦▪▫◆▸▹\-]\s+", line_text):
-                    flush_para()
-                    cleaned = re.sub(r"^[•●◦▪▫◆▸▹\-]\s+", "- ", line_text)
-                    block_chunks.append(cleaned)
+                    cleaned = ordered_re.sub(r"\1. ", styled_text)
+                    block_chunks.append(_normalize_markdown_text(cleaned))
                 else:
-                    if is_bold and len(line_text) <= 60 and not para_words:
-                        para_words.append(f"**{line_text}**")
-                    else:
-                        para_words.append(line_text)
+                    if (
+                        para_words
+                        and kv_re.match(para_words[-1].strip("*`"))
+                        and kv_re.match(raw_plain)
+                    ):
+                        flush_para()
+                    para_words.append(styled_text)
 
             flush_para()
             if block_chunks:
-                items.append((b_rect.y0, "\n".join(block_chunks)))
+                items.append(
+                    ((b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1), "\n".join(block_chunks))
+                )
 
-        items.sort(key=lambda pair: pair[0])
-        return "\n\n".join(text for _y, text in items if text.strip())
+        page_width = float(page.rect.width) if page.rect else 0.0
+        return _sort_blocks_reading_order(items, page_width)
+
+    def _page_to_markdown(self, page: fitz.Page, body_size: float) -> str:
+        items = self._page_to_markdown_items(page, body_size)
+        return "\n\n".join(text for _bbox, text in items if text.strip())
 
     def _export_markdown(self) -> None:
         if not self.page_states or self.pdf_path is None:
@@ -4759,13 +5205,21 @@ class PDFriendWindow(QMainWindow):
             out_doc = self._build_output_document()
             try:
                 body_size = self._estimate_body_font_size(out_doc)
-                pages_md: list[str] = []
+                raw_pages_items: list[list[tuple[tuple[float, float, float, float], str]]] = []
+                page_heights: list[float] = []
                 for pno in range(out_doc.page_count):
-                    page_md = self._page_to_markdown(out_doc.load_page(pno), body_size)
-                    if page_md:
-                        pages_md.append(page_md)
+                    page = out_doc.load_page(pno)
+                    raw_pages_items.append(self._page_to_markdown_items(page, body_size))
+                    page_heights.append(float(page.rect.height) if page.rect else 0.0)
             finally:
                 out_doc.close()
+
+            cleaned_pages = _strip_headers_footers(raw_pages_items, page_heights)
+            pages_md = [
+                "\n\n".join(text for _bbox, text in items if text.strip())
+                for items in cleaned_pages
+            ]
+            pages_md = [p for p in pages_md if p]
 
             md_content = "\n\n---\n\n".join(pages_md) + ("\n" if pages_md else "")
             out_path.write_text(md_content, encoding="utf-8")
