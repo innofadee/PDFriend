@@ -1108,6 +1108,40 @@ def _strip_headers_footers(
     return cleaned_pages
 
 
+_TERMINAL_PUNCT = set("。！？；：.!?;:")
+
+
+def _classify_line_break(
+    prev_bbox: tuple[float, float, float, float],
+    curr_bbox: tuple[float, float, float, float],
+    prev_text: str,
+    left_margin: float,
+    right_margin: float,
+    content_width: float,
+    body_size: float,
+    normal_gap: float,
+) -> str:
+    """Classify the break between two consecutive lines as 'paragraph', 'hard', or 'wrap'."""
+    gap = curr_bbox[1] - prev_bbox[3]
+    indented_start = (
+        (curr_bbox[0] - left_margin) > body_size * 1.2
+        and (prev_bbox[0] - left_margin) <= body_size * 0.6
+    )
+    if gap > max(normal_gap * 1.6, body_size * 0.55) or indented_start:
+        return "paragraph"
+
+    short_prev_line = (right_margin - prev_bbox[2]) > max(body_size * 1.8, content_width * 0.12)
+    ends_terminal = (
+        bool(prev_text)
+        and prev_text[-1] in _TERMINAL_PUNCT
+        and (right_margin - prev_bbox[2]) > body_size * 0.6
+    )
+    if short_prev_line or ends_terminal:
+        return "hard"
+
+    return "wrap"
+
+
 def _transform_src_rect_to_display(
     rect: fitz.Rect,
     src_rect: fitz.Rect,
@@ -5109,6 +5143,8 @@ class PDFriendWindow(QMainWindow):
         kv_re = re.compile(r"^[^:：\n]{1,28}[:：]\s*\S")
 
         info = page.get_text("dict", sort=True)
+        text_blocks: list[tuple[fitz.Rect, list[dict]]] = []
+        all_line_bboxes: list[tuple[float, float, float, float]] = []
         for block in info.get("blocks", []):
             if block.get("type") != 0:
                 continue
@@ -5116,37 +5152,93 @@ class PDFriendWindow(QMainWindow):
             b_center = fitz.Point((b_rect.x0 + b_rect.x1) / 2.0, (b_rect.y0 + b_rect.y1) / 2.0)
             if any(tr.contains(b_center) for tr in table_rects):
                 continue
+            b_lines = [ln for ln in block.get("lines", []) if ln.get("spans")]
+            if not b_lines:
+                continue
+            text_blocks.append((b_rect, b_lines))
+            for ln in b_lines:
+                lb = ln.get("bbox")
+                if lb:
+                    all_line_bboxes.append((float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3])))
 
+        if all_line_bboxes:
+            x0_sorted = sorted(b[0] for b in all_line_bboxes)
+            x1_sorted = sorted(b[2] for b in all_line_bboxes)
+            left_margin = x0_sorted[max(0, int(len(x0_sorted) * 0.1))]
+            right_margin = x1_sorted[min(len(x1_sorted) - 1, int(len(x1_sorted) * 0.9))]
+            content_width = max(1.0, right_margin - left_margin)
+            gaps: list[float] = []
+            for _b_rect, b_lines in text_blocks:
+                for idx in range(1, len(b_lines)):
+                    pb = b_lines[idx - 1].get("bbox")
+                    cb = b_lines[idx].get("bbox")
+                    if pb and cb:
+                        g = float(cb[1]) - float(pb[3])
+                        if 0.0 <= g <= body_size * 1.5:
+                            gaps.append(g)
+            if gaps:
+                gaps.sort()
+                normal_gap = gaps[len(gaps) // 2]
+            else:
+                normal_gap = body_size * 0.25
+        else:
+            left_margin = 0.0
+            right_margin = float(page.rect.width) if page.rect else 0.0
+            content_width = max(1.0, right_margin)
+            normal_gap = body_size * 0.25
+
+        for b_rect, b_lines in text_blocks:
             para_words: list[str] = []
-            block_chunks: list[str] = []
+            hard_lines: list[str] = []
+            block_chunks: list[tuple[str, str]] = []  # (separator_before, text)
+            prev_line_bbox: tuple[float, float, float, float] | None = None
+            prev_raw_plain: str = ""
+            pending_sep: str = "\n"
 
-            def flush_para() -> None:
+            def flush_soft_line() -> None:
                 if para_words:
                     joined = _normalize_markdown_text(
                         _smart_join_words(para_words, dehyphenate=True)
                     )
                     if joined:
-                        block_chunks.append(joined)
+                        hard_lines.append(joined)
                     para_words.clear()
 
+            def flush_para(next_sep: str = "\n") -> None:
+                nonlocal pending_sep, prev_line_bbox, prev_raw_plain
+                flush_soft_line()
+                if hard_lines:
+                    block_chunks.append((pending_sep, "  \n".join(hard_lines)))
+                    hard_lines.clear()
+                pending_sep = next_sep
+                prev_line_bbox = None
+                prev_raw_plain = ""
+
             def append_heading(prefix: str, text: str) -> None:
-                flush_para()
-                if block_chunks and block_chunks[-1].startswith(prefix):
-                    prev_body = block_chunks[-1][len(prefix) :]
+                flush_para("\n")
+                if block_chunks and block_chunks[-1][1].startswith(prefix):
+                    prev_sep, prev_chunk = block_chunks[-1]
+                    prev_body = prev_chunk[len(prefix) :]
                     merged = _normalize_markdown_text(
                         _smart_join_words([prev_body, text], dehyphenate=True)
                     )
-                    block_chunks[-1] = f"{prefix}{merged}"
+                    block_chunks[-1] = (prev_sep, f"{prefix}{merged}")
                 else:
-                    block_chunks.append(f"{prefix}{text}")
+                    block_chunks.append((pending_sep, f"{prefix}{text}"))
 
-            for line in block.get("lines", []):
+            for line in b_lines:
                 spans = line.get("spans", [])
                 raw_plain, styled_text, avg_size, _is_bold = _format_line_spans(
                     spans, body_size
                 )
                 if not raw_plain:
                     continue
+                lb = line.get("bbox")
+                curr_bbox = (
+                    (float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3]))
+                    if lb
+                    else (b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1)
+                )
 
                 if avg_size >= body_size * 1.55:
                     append_heading("# ", raw_plain)
@@ -5155,26 +5247,52 @@ class PDFriendWindow(QMainWindow):
                 elif avg_size >= body_size * 1.14 and len(raw_plain) <= 80:
                     append_heading("### ", raw_plain)
                 elif bullet_re.match(raw_plain):
-                    flush_para()
+                    flush_para("\n")
                     cleaned = bullet_re.sub("- ", styled_text)
-                    block_chunks.append(_normalize_markdown_text(cleaned))
+                    block_chunks.append((pending_sep, _normalize_markdown_text(cleaned)))
                 elif ordered_re.match(raw_plain):
-                    flush_para()
+                    flush_para("\n")
                     cleaned = ordered_re.sub(r"\1. ", styled_text)
-                    block_chunks.append(_normalize_markdown_text(cleaned))
+                    block_chunks.append((pending_sep, _normalize_markdown_text(cleaned)))
                 else:
                     if (
                         para_words
                         and kv_re.match(para_words[-1].strip("*`"))
                         and kv_re.match(raw_plain)
                     ):
-                        flush_para()
-                    para_words.append(styled_text)
+                        flush_para("\n")
+                        para_words.append(styled_text)
+                    elif prev_line_bbox is not None:
+                        kind = _classify_line_break(
+                            prev_line_bbox,
+                            curr_bbox,
+                            prev_raw_plain,
+                            left_margin,
+                            right_margin,
+                            content_width,
+                            body_size,
+                            normal_gap,
+                        )
+                        if kind == "paragraph":
+                            flush_para("\n\n")
+                            para_words.append(styled_text)
+                        elif kind == "hard":
+                            flush_soft_line()
+                            para_words.append(styled_text)
+                        else:
+                            para_words.append(styled_text)
+                    else:
+                        para_words.append(styled_text)
+                    prev_line_bbox = curr_bbox
+                    prev_raw_plain = raw_plain
 
-            flush_para()
+            flush_para("\n")
             if block_chunks:
+                parts = [block_chunks[0][1]]
+                for sep, chunk in block_chunks[1:]:
+                    parts.append(sep + chunk)
                 items.append(
-                    ((b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1), "\n".join(block_chunks))
+                    ((b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1), "".join(parts))
                 )
 
         page_width = float(page.rect.width) if page.rect else 0.0

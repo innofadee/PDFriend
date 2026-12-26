@@ -24,6 +24,8 @@ _TARGET_SYMBOLS = {
     "_sort_blocks_reading_order",
     "_PAGE_NUM_RE",
     "_strip_headers_footers",
+    "_TERMINAL_PUNCT",
+    "_classify_line_break",
 }
 
 
@@ -51,6 +53,7 @@ _is_valid_markdown_table = _H["_is_valid_markdown_table"]
 _format_line_spans = _H["_format_line_spans"]
 _sort_blocks_reading_order = _H["_sort_blocks_reading_order"]
 _strip_headers_footers = _H["_strip_headers_footers"]
+_classify_line_break = _H["_classify_line_break"]
 
 
 class TestMarkdownNormalization(unittest.TestCase):
@@ -165,6 +168,73 @@ class TestHeaderFooterStripping(unittest.TestCase):
         ]
         cleaned = _strip_headers_footers(pages, [h, h])
         self.assertEqual([[t for _b, t in p] for p in cleaned], [["Page 1 body"], ["Page 2 body"]])
+
+
+class TestLineBreakClassification(unittest.TestCase):
+    def test_soft_wrap_full_width_line(self) -> None:
+        kind = _classify_line_break(
+            prev_bbox=(50.0, 100.0, 540.0, 114.0),
+            curr_bbox=(50.0, 118.0, 500.0, 132.0),
+            prev_text="continues onto the next",
+            left_margin=50.0,
+            right_margin=550.0,
+            content_width=500.0,
+            body_size=12.0,
+            normal_gap=4.0,
+        )
+        self.assertEqual(kind, "wrap")
+
+    def test_hard_enter_short_line(self) -> None:
+        kind = _classify_line_break(
+            prev_bbox=(50.0, 100.0, 220.0, 114.0),
+            curr_bbox=(50.0, 118.0, 240.0, 132.0),
+            prev_text="Short line one",
+            left_margin=50.0,
+            right_margin=550.0,
+            content_width=500.0,
+            body_size=12.0,
+            normal_gap=4.0,
+        )
+        self.assertEqual(kind, "hard")
+
+    def test_hard_enter_terminal_punctuation(self) -> None:
+        kind = _classify_line_break(
+            prev_bbox=(50.0, 100.0, 520.0, 114.0),
+            curr_bbox=(50.0, 118.0, 480.0, 132.0),
+            prev_text="這是一句結束。",
+            left_margin=50.0,
+            right_margin=550.0,
+            content_width=500.0,
+            body_size=12.0,
+            normal_gap=4.0,
+        )
+        self.assertEqual(kind, "hard")
+
+    def test_paragraph_break_large_gap(self) -> None:
+        kind = _classify_line_break(
+            prev_bbox=(50.0, 100.0, 540.0, 114.0),
+            curr_bbox=(50.0, 130.0, 540.0, 144.0),
+            prev_text="end of paragraph",
+            left_margin=50.0,
+            right_margin=550.0,
+            content_width=500.0,
+            body_size=12.0,
+            normal_gap=4.0,
+        )
+        self.assertEqual(kind, "paragraph")
+
+    def test_paragraph_break_first_line_indent(self) -> None:
+        kind = _classify_line_break(
+            prev_bbox=(50.0, 100.0, 535.0, 114.0),
+            curr_bbox=(74.0, 118.0, 540.0, 132.0),
+            prev_text="上一段結尾",
+            left_margin=50.0,
+            right_margin=550.0,
+            content_width=500.0,
+            body_size=12.0,
+            normal_gap=4.0,
+        )
+        self.assertEqual(kind, "paragraph")
 
 
 if __name__ == "__main__":
