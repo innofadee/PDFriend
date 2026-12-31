@@ -1142,6 +1142,102 @@ def _classify_line_break(
     return "wrap"
 
 
+def _extract_quote_bars(
+    drawings: list[dict],
+    body_size: float,
+    table_rects: list[tuple[float, float, float, float]],
+    page_height: float = 0.0,
+) -> list[tuple[float, float, float, float]]:
+    """Extract thin vertical bars from page drawings that likely mark blockquotes."""
+    bars: list[tuple[float, float, float, float]] = []
+    max_w = max(6.0, body_size * 0.45)
+    min_h = max(10.0, body_size * 0.9)
+    for d in drawings:
+        rect = d.get("rect")
+        if rect is None:
+            continue
+        if isinstance(rect, (tuple, list)) and len(rect) == 4:
+            bx0, by0, bx1, by1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+        else:
+            bx0, by0, bx1, by1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
+        w = bx1 - bx0
+        h = by1 - by0
+        if not (0.0 <= w <= max_w and h >= min_h):
+            continue
+        if page_height > 0.0 and h >= page_height * 0.85:
+            continue
+        cx = (bx0 + bx1) / 2.0
+        cy = (by0 + by1) / 2.0
+        if any(tx0 - 2.0 <= cx <= tx1 + 2.0 and ty0 - 2.0 <= cy <= ty1 + 2.0 for tx0, ty0, tx1, ty1 in table_rects):
+            continue
+        bars.append((bx0, by0, bx1, by1))
+    return bars
+
+
+def _has_left_quote_bar(
+    line_bbox: tuple[float, float, float, float],
+    quote_bars: list[tuple[float, float, float, float]],
+    body_size: float,
+) -> bool:
+    """Return True if a vertical quote bar sits immediately to the left of line_bbox."""
+    if not quote_bars:
+        return False
+    lx0, ly0, _lx1, ly1 = line_bbox
+    lh = max(1.0, ly1 - ly0)
+    max_dist = body_size * 2.5
+    for bx0, by0, bx1, by1 in quote_bars:
+        if bx0 > lx0:
+            continue
+        if -2.0 <= (lx0 - bx1) <= max_dist:
+            overlap = min(ly1, by1) - max(ly0, by0)
+            if overlap >= lh * 0.4:
+                return True
+    return False
+
+
+_QUOTE_WRAP_PAIRS = (
+    ("「", "」"),
+    ("『", "』"),
+    ("“", "”"),
+    ('"', '"'),
+    ("‘", "’"),
+)
+
+
+def _is_sustained_quote_block(
+    line_bboxes: list[tuple[float, float, float, float]],
+    line_texts: list[str],
+    left_margin: float,
+    content_width: float,
+    body_size: float,
+) -> bool:
+    """Detect whether a block of body lines is an indented blockquote."""
+    if not line_bboxes or len(line_bboxes) != len(line_texts):
+        return False
+    min_indent = body_size * 1.2
+    max_indent = min(body_size * 6.0, content_width * 0.25) if content_width > 0 else body_size * 6.0
+    if max_indent <= min_indent:
+        return False
+    for bbox in line_bboxes:
+        indent = bbox[0] - left_margin
+        if indent < min_indent or indent > max_indent:
+            return False
+    if len(line_bboxes) >= 2:
+        x0s = [b[0] for b in line_bboxes]
+        return (max(x0s) - min(x0s)) <= body_size * 0.8
+    txt = line_texts[0].strip()
+    return any(txt.startswith(o) and txt.endswith(c) and len(txt) >= 2 for o, c in _QUOTE_WRAP_PAIRS)
+
+
+def _format_blockquote(text: str) -> str:
+    """Prefix each line of a block with Markdown blockquote markers."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.rstrip()
+        out_lines.append(f"> {stripped}" if stripped else ">")
+    return "\n".join(out_lines)
+
+
 def _transform_src_rect_to_display(
     rect: fitz.Rect,
     src_rect: fitz.Rect,
@@ -5134,6 +5230,9 @@ class PDFriendWindow(QMainWindow):
             pass
 
         table_rects = [t[1] for t in table_entries]
+        table_rect_tuples = [(tr.x0, tr.y0, tr.x1, tr.y1) for tr in table_rects]
+        page_height = float(page.rect.height) if page.rect else 0.0
+        quote_bars: list[tuple[float, float, float, float]] = []
         items: list[tuple[tuple[float, float, float, float], str]] = [
             (bbox, md) for bbox, _r, md in table_entries
         ]
@@ -5187,45 +5286,14 @@ class PDFriendWindow(QMainWindow):
             content_width = max(1.0, right_margin)
             normal_gap = body_size * 0.25
 
+        try:
+            drawings = page.get_drawings()
+            quote_bars = _extract_quote_bars(drawings, body_size, table_rect_tuples, page_height)
+        except Exception:
+            quote_bars = []
+
         for b_rect, b_lines in text_blocks:
-            para_words: list[str] = []
-            hard_lines: list[str] = []
-            block_chunks: list[tuple[str, str]] = []  # (separator_before, text)
-            prev_line_bbox: tuple[float, float, float, float] | None = None
-            prev_raw_plain: str = ""
-            pending_sep: str = "\n"
-
-            def flush_soft_line() -> None:
-                if para_words:
-                    joined = _normalize_markdown_text(
-                        _smart_join_words(para_words, dehyphenate=True)
-                    )
-                    if joined:
-                        hard_lines.append(joined)
-                    para_words.clear()
-
-            def flush_para(next_sep: str = "\n") -> None:
-                nonlocal pending_sep, prev_line_bbox, prev_raw_plain
-                flush_soft_line()
-                if hard_lines:
-                    block_chunks.append((pending_sep, "  \n".join(hard_lines)))
-                    hard_lines.clear()
-                pending_sep = next_sep
-                prev_line_bbox = None
-                prev_raw_plain = ""
-
-            def append_heading(prefix: str, text: str) -> None:
-                flush_para("\n")
-                if block_chunks and block_chunks[-1][1].startswith(prefix):
-                    prev_sep, prev_chunk = block_chunks[-1]
-                    prev_body = prev_chunk[len(prefix) :]
-                    merged = _normalize_markdown_text(
-                        _smart_join_words([prev_body, text], dehyphenate=True)
-                    )
-                    block_chunks[-1] = (prev_sep, f"{prefix}{merged}")
-                else:
-                    block_chunks.append((pending_sep, f"{prefix}{text}"))
-
+            parsed_lines: list[tuple[str, str, float, tuple[float, float, float, float]]] = []
             for line in b_lines:
                 spans = line.get("spans", [])
                 raw_plain, styled_text, avg_size, _is_bold = _format_line_spans(
@@ -5239,6 +5307,76 @@ class PDFriendWindow(QMainWindow):
                     if lb
                     else (b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1)
                 )
+                parsed_lines.append((raw_plain, styled_text, avg_size, curr_bbox))
+
+            if not parsed_lines:
+                continue
+
+            all_body_lines = all(
+                not (
+                    avg_sz >= body_size * 1.55
+                    or avg_sz >= body_size * 1.30
+                    or (avg_sz >= body_size * 1.14 and len(rp) <= 80)
+                    or bullet_re.match(rp)
+                    or ordered_re.match(rp)
+                )
+                for rp, _st, avg_sz, _cb in parsed_lines
+            )
+            block_is_sustained_quote = all_body_lines and _is_sustained_quote_block(
+                [cb for _rp, _st, _sz, cb in parsed_lines],
+                [rp for rp, _st, _sz, _cb in parsed_lines],
+                left_margin,
+                content_width,
+                body_size,
+            )
+
+            para_words: list[str] = []
+            hard_lines: list[str] = []
+            block_chunks: list[tuple[str, str]] = []  # (separator_before, text)
+            prev_line_bbox: tuple[float, float, float, float] | None = None
+            prev_raw_plain: str = ""
+            pending_sep: str = "\n"
+            para_is_quote: bool = False
+
+            def flush_soft_line() -> None:
+                if para_words:
+                    joined = _normalize_markdown_text(
+                        _smart_join_words(para_words, dehyphenate=True)
+                    )
+                    if joined:
+                        hard_lines.append(joined)
+                    para_words.clear()
+
+            def flush_para(next_sep: str = "\n") -> None:
+                nonlocal pending_sep, prev_line_bbox, prev_raw_plain, para_is_quote
+                flush_soft_line()
+                if hard_lines:
+                    chunk_text = "  \n".join(hard_lines)
+                    if para_is_quote:
+                        chunk_text = _format_blockquote(chunk_text)
+                    block_chunks.append((pending_sep, chunk_text))
+                    hard_lines.clear()
+                pending_sep = next_sep
+                prev_line_bbox = None
+                prev_raw_plain = ""
+                para_is_quote = False
+
+            def append_heading(prefix: str, text: str) -> None:
+                flush_para("\n")
+                if block_chunks and block_chunks[-1][1].startswith(prefix):
+                    prev_sep, prev_chunk = block_chunks[-1]
+                    prev_body = prev_chunk[len(prefix) :]
+                    merged = _normalize_markdown_text(
+                        _smart_join_words([prev_body, text], dehyphenate=True)
+                    )
+                    block_chunks[-1] = (prev_sep, f"{prefix}{merged}")
+                else:
+                    block_chunks.append((pending_sep, f"{prefix}{text}"))
+
+            for raw_plain, styled_text, avg_size, curr_bbox in parsed_lines:
+                line_is_quote = block_is_sustained_quote or _has_left_quote_bar(
+                    curr_bbox, quote_bars, body_size
+                )
 
                 if avg_size >= body_size * 1.55:
                     append_heading("# ", raw_plain)
@@ -5249,18 +5387,27 @@ class PDFriendWindow(QMainWindow):
                 elif bullet_re.match(raw_plain):
                     flush_para("\n")
                     cleaned = bullet_re.sub("- ", styled_text)
-                    block_chunks.append((pending_sep, _normalize_markdown_text(cleaned)))
+                    chunk = _normalize_markdown_text(cleaned)
+                    if line_is_quote:
+                        chunk = _format_blockquote(chunk)
+                    block_chunks.append((pending_sep, chunk))
                 elif ordered_re.match(raw_plain):
                     flush_para("\n")
                     cleaned = ordered_re.sub(r"\1. ", styled_text)
-                    block_chunks.append((pending_sep, _normalize_markdown_text(cleaned)))
+                    chunk = _normalize_markdown_text(cleaned)
+                    if line_is_quote:
+                        chunk = _format_blockquote(chunk)
+                    block_chunks.append((pending_sep, chunk))
                 else:
+                    if (para_words or hard_lines) and line_is_quote != para_is_quote:
+                        flush_para("\n\n")
                     if (
                         para_words
                         and kv_re.match(para_words[-1].strip("*`"))
                         and kv_re.match(raw_plain)
                     ):
                         flush_para("\n")
+                        para_is_quote = line_is_quote
                         para_words.append(styled_text)
                     elif prev_line_bbox is not None:
                         kind = _classify_line_break(
@@ -5275,13 +5422,17 @@ class PDFriendWindow(QMainWindow):
                         )
                         if kind == "paragraph":
                             flush_para("\n\n")
+                            para_is_quote = line_is_quote
                             para_words.append(styled_text)
                         elif kind == "hard":
                             flush_soft_line()
+                            para_is_quote = line_is_quote
                             para_words.append(styled_text)
                         else:
+                            para_is_quote = line_is_quote
                             para_words.append(styled_text)
                     else:
+                        para_is_quote = line_is_quote
                         para_words.append(styled_text)
                     prev_line_bbox = curr_bbox
                     prev_raw_plain = raw_plain

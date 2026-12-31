@@ -26,6 +26,11 @@ _TARGET_SYMBOLS = {
     "_strip_headers_footers",
     "_TERMINAL_PUNCT",
     "_classify_line_break",
+    "_extract_quote_bars",
+    "_has_left_quote_bar",
+    "_QUOTE_WRAP_PAIRS",
+    "_is_sustained_quote_block",
+    "_format_blockquote",
 }
 
 
@@ -54,6 +59,10 @@ _format_line_spans = _H["_format_line_spans"]
 _sort_blocks_reading_order = _H["_sort_blocks_reading_order"]
 _strip_headers_footers = _H["_strip_headers_footers"]
 _classify_line_break = _H["_classify_line_break"]
+_extract_quote_bars = _H["_extract_quote_bars"]
+_has_left_quote_bar = _H["_has_left_quote_bar"]
+_is_sustained_quote_block = _H["_is_sustained_quote_block"]
+_format_blockquote = _H["_format_blockquote"]
 
 
 class TestMarkdownNormalization(unittest.TestCase):
@@ -235,6 +244,73 @@ class TestLineBreakClassification(unittest.TestCase):
             normal_gap=4.0,
         )
         self.assertEqual(kind, "paragraph")
+
+
+class TestBlockquoteDetection(unittest.TestCase):
+    def test_extract_and_match_left_quote_bar(self) -> None:
+        drawings = [
+            {"rect": (48.0, 100.0, 50.0, 140.0)},  # thin vertical quote bar
+            {"rect": (50.0, 200.0, 500.0, 201.0)},  # horizontal divider (ignored)
+            {"rect": (10.0, 10.0, 12.0, 780.0)},   # full-page border (ignored)
+            {"rect": (198.0, 300.0, 200.0, 350.0)},  # inside table (ignored)
+        ]
+        bars = _extract_quote_bars(
+            drawings,
+            body_size=12.0,
+            table_rects=[(190.0, 290.0, 450.0, 380.0)],
+            page_height=800.0,
+        )
+        self.assertEqual(bars, [(48.0, 100.0, 50.0, 140.0)])
+        self.assertTrue(_has_left_quote_bar((60.0, 102.0, 400.0, 116.0), bars, 12.0))
+        self.assertFalse(_has_left_quote_bar((60.0, 160.0, 400.0, 174.0), bars, 12.0))
+
+    def test_sustained_indented_quote_block(self) -> None:
+        # Multi-line aligned indent is treated as a quote
+        self.assertTrue(
+            _is_sustained_quote_block(
+                [(74.0, 100.0, 480.0, 114.0), (74.0, 118.0, 420.0, 132.0)],
+                ["Quoted line one", "Quoted line two"],
+                left_margin=50.0,
+                content_width=500.0,
+                body_size=12.0,
+            )
+        )
+        # Normal first-line indent paragraph (second line returns to left_margin) is NOT a quote
+        self.assertFalse(
+            _is_sustained_quote_block(
+                [(74.0, 100.0, 480.0, 114.0), (50.0, 118.0, 420.0, 132.0)],
+                ["Normal first line", "Second line at margin"],
+                left_margin=50.0,
+                content_width=500.0,
+                body_size=12.0,
+            )
+        )
+        # Single indented line without quotation marks is NOT a quote
+        self.assertFalse(
+            _is_sustained_quote_block(
+                [(74.0, 100.0, 300.0, 114.0)],
+                ["Single short paragraph."],
+                left_margin=50.0,
+                content_width=500.0,
+                body_size=12.0,
+            )
+        )
+        # Single indented line wrapped in quotation marks IS a quote
+        self.assertTrue(
+            _is_sustained_quote_block(
+                [(74.0, 100.0, 300.0, 114.0)],
+                ["「這是一段引文。」"],
+                left_margin=50.0,
+                content_width=500.0,
+                body_size=12.0,
+            )
+        )
+
+    def test_format_blockquote(self) -> None:
+        self.assertEqual(
+            _format_blockquote("Line 1\n\nLine 2"),
+            "> Line 1\n>\n> Line 2",
+        )
 
 
 if __name__ == "__main__":
