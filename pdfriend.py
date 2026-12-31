@@ -14,6 +14,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -60,6 +61,7 @@ from PySide6.QtWidgets import (
     QDockWidget,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QGraphicsItem,
     QGraphicsObject,
     QGraphicsPathItem,
@@ -77,6 +79,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QProgressDialog,
     QPushButton,
     QRadioButton,
@@ -88,7 +91,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 GITHUB_REPO = "innofadee/PDFriend"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -2314,6 +2317,92 @@ class PdfCanvasView(QGraphicsView):
         super().wheelEvent(event)
 
 
+class _BusyHandle:
+    """Handle passed out by PDFriendWindow._busy_notice to update text/progress."""
+
+    def __init__(
+        self,
+        window: PDFriendWindow,
+        overlay: _BusyOverlay | None = None,
+        dialog: QProgressDialog | None = None,
+    ) -> None:
+        self._window = window
+        self._overlay = overlay
+        self._dialog = dialog
+
+    def update(self, message: str, value: int | None = None, maximum: int | None = None) -> None:
+        self._window.statusBar().showMessage(message)
+        if self._dialog is not None:
+            if maximum is not None:
+                self._dialog.setMaximum(maximum)
+            if value is not None:
+                self._dialog.setValue(value)
+            self._dialog.setLabelText(message)
+        elif self._overlay is not None:
+            self._overlay.set_status(message, value=value, maximum=maximum)
+        QApplication.processEvents()
+
+    def was_canceled(self) -> bool:
+        if self._dialog is not None:
+            return self._dialog.wasCanceled()
+        return False
+
+
+class _BusyOverlay(QWidget):
+    """Translucent themed overlay shown over the main window during heavy work."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("busyOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setVisible(False)
+
+        outer = QVBoxLayout(self)
+        outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        card = QFrame(self)
+        card.setObjectName("busyCard")
+        card.setMinimumWidth(300)
+        card.setMaximumWidth(460)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(24, 20, 24, 20)
+        card_layout.setSpacing(12)
+
+        self._label = QLabel("處理中，請稍候...", card)
+        self._label.setObjectName("busyLabel")
+        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._label.setWordWrap(True)
+        card_layout.addWidget(self._label)
+
+        self._bar = QProgressBar(card)
+        self._bar.setObjectName("busyProgressBar")
+        self._bar.setTextVisible(False)
+        self._bar.setRange(0, 0)
+        self._bar.setFixedHeight(8)
+        card_layout.addWidget(self._bar)
+
+        outer.addWidget(card)
+
+    def set_status(self, message: str, value: int | None = None, maximum: int | None = None) -> None:
+        self._label.setText(message)
+        if maximum is not None:
+            self._bar.setRange(0, max(0, maximum))
+        if value is not None and self._bar.maximum() > 0:
+            self._bar.setValue(max(0, min(value, self._bar.maximum())))
+        elif maximum == 0:
+            self._bar.setRange(0, 0)
+
+    def show_message(self, message: str, maximum: int = 0) -> None:
+        self._bar.setRange(0, max(0, maximum))
+        if maximum > 0:
+            self._bar.setValue(0)
+        self._label.setText(message)
+        if self.parentWidget() is not None:
+            self.setGeometry(self.parentWidget().rect())
+        self.raise_()
+        self.show()
+
+
 class PDFriendWindow(QMainWindow):
     """Main window for signing, writing, stamping, managing pages, printing, and flattening PDFs."""
 
@@ -2359,6 +2448,8 @@ class PDFriendWindow(QMainWindow):
         self._selected_word_rects: list[tuple[int, QRectF]] = []
         self._ocr_worker: OcrWorker | None = None
         self._ocr_progress_dlg: QProgressDialog | None = None
+        self._busy_depth: int = 0
+        self._busy_overlay = _BusyOverlay(self)
 
         self.sign_path: str = default_sign_path()
         self.sign_pixmap: QPixmap | None = QPixmap(self.sign_path) if self.sign_path else None
@@ -2598,6 +2689,28 @@ class PDFriendWindow(QMainWindow):
                 border-top: 1px solid {sep};
                 padding: 3px 10px;
                 font-size: 12px;
+            }}
+            QWidget#busyOverlay {{
+                background-color: {"rgba(255, 255, 255, 165)" if self._theme == "light" else "rgba(0, 0, 0, 125)"};
+            }}
+            QFrame#busyCard {{
+                background-color: {bg_bar};
+                border: 1px solid {border_strong};
+                border-radius: 10px;
+            }}
+            QLabel#busyLabel {{
+                color: {fg_main};
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QProgressBar#busyProgressBar {{
+                background-color: {bg_ctrl};
+                border: 1px solid {border};
+                border-radius: 4px;
+            }}
+            QProgressBar#busyProgressBar::chunk {{
+                background-color: {accent};
+                border-radius: 3px;
             }}
         """)
 
@@ -3279,6 +3392,61 @@ class PDFriendWindow(QMainWindow):
         }
         self.statusBar().showMessage(hints.get(mode, ""))
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._busy_overlay.isVisible():
+            self._busy_overlay.setGeometry(self.rect())
+
+    @contextmanager
+    def _busy_notice(
+        self,
+        message: str,
+        *,
+        progress_title: str | None = None,
+        total: int = 0,
+        cancelable: bool = False,
+    ):
+        """Show a working notice (themed overlay or QProgressDialog) plus wait cursor."""
+        self._busy_depth += 1
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.statusBar().showMessage(message)
+
+        dlg: QProgressDialog | None = None
+        show_overlay = False
+        if progress_title is not None:
+            cancel_text = "取消" if cancelable else ""
+            dlg = QProgressDialog(message, cancel_text, 0, max(0, total), self)
+            dlg.setWindowTitle(progress_title)
+            dlg.setWindowModality(Qt.WindowModality.WindowModal)
+            dlg.setMinimumDuration(0)
+            dlg.setMinimumWidth(360)
+            dlg.setAutoClose(False)
+            dlg.setAutoReset(False)
+            if not cancelable:
+                dlg.setCancelButton(None)
+            dlg.show()
+            handle = _BusyHandle(self, dialog=dlg)
+        else:
+            if not self._busy_overlay.isVisible():
+                self._busy_overlay.show_message(message, maximum=max(0, total))
+                show_overlay = True
+            else:
+                self._busy_overlay.set_status(message, maximum=max(0, total))
+            handle = _BusyHandle(self, overlay=self._busy_overlay)
+
+        QApplication.processEvents()
+        try:
+            yield handle
+        finally:
+            if dlg is not None:
+                dlg.close()
+                dlg.deleteLater()
+            if show_overlay:
+                self._busy_overlay.hide()
+            QApplication.restoreOverrideCursor()
+            self._busy_depth = max(0, self._busy_depth - 1)
+            QApplication.processEvents()
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if not self._shown_once:
@@ -3389,7 +3557,8 @@ class PDFriendWindow(QMainWindow):
         self.dirty = False
         self.view.fit_mode = "width"
         self.setWindowTitle(f"PDFriend v{APP_VERSION} — {path.name}")
-        self._rebuild_scene_and_thumbs(scroll_to=0)
+        with self._busy_notice(f"正在開啟 {path.name}...", total=doc.page_count) as notice:
+            self._rebuild_scene_and_thumbs(scroll_to=0, notice=notice)
         QTimer.singleShot(0, self._fit_width)
         self._update_ui_state()
         form_cnt = self._count_fillable_widgets()
@@ -3419,7 +3588,8 @@ class PDFriendWindow(QMainWindow):
             pos = insert_after + 1
             self.page_states[pos:pos] = new_states
             target = pos
-        self._rebuild_scene_and_thumbs(scroll_to=target)
+        with self._busy_notice(f"正在插入 {path.name}...", total=len(self.page_states)) as notice:
+            self._rebuild_scene_and_thumbs(scroll_to=target, notice=notice)
         self._update_ui_state()
         self.statusBar().showMessage(f"已插入 {path.name}（{doc.page_count} 頁）", 5000)
 
@@ -3446,7 +3616,11 @@ class PDFriendWindow(QMainWindow):
             qimg = qimg.copy(cx, cy, cw, ch)
         return qimg
 
-    def _rebuild_scene_and_thumbs(self, scroll_to: int | None = None) -> None:
+    def _rebuild_scene_and_thumbs(
+        self,
+        scroll_to: int | None = None,
+        notice: _BusyHandle | None = None,
+    ) -> None:
         self._text_sel_items.clear()
         self._text_sel_anchor = None
         self._text_sel_end = None
@@ -3490,7 +3664,7 @@ class PDFriendWindow(QMainWindow):
         total_w = max_w_sc + PAGE_GAP * 2.0
         self.scene.setSceneRect(0.0, 0.0, total_w, y_cursor)
 
-        self._rebuild_thumbnails()
+        self._rebuild_thumbnails(notice=notice)
         self._render_visible_pages()
 
         if scroll_to is not None and 0 <= scroll_to < len(self.page_layouts):
@@ -3926,16 +4100,27 @@ class PDFriendWindow(QMainWindow):
             return
         self._scroll_to_page(row)
 
-    def _rebuild_thumbnails(self) -> None:
-        self._syncing_page_ui = True
-        self.list_thumbs.clear()
-        for idx, state in enumerate(self.page_states):
-            qimg = self._render_state_qimage(state, 0.28)
-            item = QListWidgetItem(QIcon(QPixmap.fromImage(qimg)), f"第 {idx + 1} 頁")
-            self.list_thumbs.addItem(item)
-        if 0 <= self.current_page_idx < self.list_thumbs.count():
-            self.list_thumbs.setCurrentRow(self.current_page_idx)
-        self._syncing_page_ui = False
+    def _rebuild_thumbnails(self, notice: _BusyHandle | None = None) -> None:
+        total = len(self.page_states)
+        own_ctx = None
+        if notice is None and total >= 8:
+            own_ctx = self._busy_notice(f"正在產生縮圖 (0/{total})...", total=total)
+            notice = own_ctx.__enter__()
+        try:
+            self._syncing_page_ui = True
+            self.list_thumbs.clear()
+            for idx, state in enumerate(self.page_states):
+                if notice is not None and (idx == 0 or (idx + 1) % 2 == 0 or idx + 1 == total):
+                    notice.update(f"正在產生頁面縮圖（{idx + 1}/{total}）...", value=idx + 1, maximum=total)
+                qimg = self._render_state_qimage(state, 0.28)
+                item = QListWidgetItem(QIcon(QPixmap.fromImage(qimg)), f"第 {idx + 1} 頁")
+                self.list_thumbs.addItem(item)
+            if 0 <= self.current_page_idx < self.list_thumbs.count():
+                self.list_thumbs.setCurrentRow(self.current_page_idx)
+            self._syncing_page_ui = False
+        finally:
+            if own_ctx is not None:
+                own_ctx.__exit__(None, None, None)
 
     def _move_current_page(self, delta: int) -> None:
         if not self.page_states:
@@ -4184,19 +4369,37 @@ class PDFriendWindow(QMainWindow):
     def _auto_crop_all_pages(self) -> None:
         if not self.page_states:
             return
-        self._push_undo()
-        cropped_count = 0
-        for state in self.page_states:
-            dl, dt, dr, db = self._detect_black_border_margins(state)
-            if dl > 0 or dt > 0 or dr > 0 or db > 0:
-                self._apply_crop_delta(state, dl, dt, dr, db)
-                cropped_count += 1
-        if cropped_count == 0:
-            self.undo_stack.pop()
-            self.dirty = bool(self.undo_stack)
+        total = len(self.page_states)
+        detected: list[tuple[PageState, tuple[float, float, float, float]]] = []
+        canceled = False
+        with self._busy_notice(
+            f"正在偵測黑邊（0/{total}）...",
+            progress_title="自動裁切黑邊",
+            total=total,
+            cancelable=True,
+        ) as notice:
+            for idx, state in enumerate(self.page_states):
+                if notice.was_canceled():
+                    canceled = True
+                    break
+                notice.update(f"正在偵測黑邊（第 {idx + 1}/{total} 頁）...", value=idx + 1)
+                margins = self._detect_black_border_margins(state)
+                if any(m > 0 for m in margins):
+                    detected.append((state, margins))
+
+        if canceled:
+            self.statusBar().showMessage("已取消自動裁切黑邊", 4000)
+            return
+        if not detected:
             self.statusBar().showMessage("未偵測到明顯的黑邊需要裁切", 4000)
             return
-        self._rebuild_scene_and_thumbs(scroll_to=self.current_page_idx)
+
+        self._push_undo()
+        for state, (dl, dt, dr, db) in detected:
+            self._apply_crop_delta(state, dl, dt, dr, db)
+        cropped_count = len(detected)
+        with self._busy_notice("正在更新頁面顯示...", total=total) as notice:
+            self._rebuild_scene_and_thumbs(scroll_to=self.current_page_idx, notice=notice)
         self._update_ui_state()
         self.statusBar().showMessage(f"已自動裁除 {cropped_count} 頁的黑邊（Ctrl+Z 可復原）", 6000)
 
@@ -4720,40 +4923,59 @@ class PDFriendWindow(QMainWindow):
         if dlg.exec() != QPrintDialog.DialogCode.Accepted:
             return
 
-        out_doc = self._build_output_document()
+        out_doc = None
         try:
-            if printer.printRange() == QPrinter.PrintRange.PageRange:
-                start_p = max(1, printer.fromPage()) - 1
-                end_p = min(out_doc.page_count, printer.toPage()) - 1
-                page_indices = list(range(start_p, end_p + 1))
-            else:
-                page_indices = list(range(out_doc.page_count))
+            with self._busy_notice(
+                "正在準備列印文件...",
+                progress_title="列印 PDF",
+                total=0,
+                cancelable=True,
+            ) as notice:
+                out_doc = self._build_output_document()
+                if printer.printRange() == QPrinter.PrintRange.PageRange:
+                    start_p = max(1, printer.fromPage()) - 1
+                    end_p = min(out_doc.page_count, printer.toPage()) - 1
+                    page_indices = list(range(start_p, end_p + 1))
+                else:
+                    page_indices = list(range(out_doc.page_count))
 
-            painter = QPainter(printer)
-            if not painter.isActive():
-                QMessageBox.critical(self, "列印失敗", "無法初始化印表機繪圖裝置。")
-                return
-            zoom = PRINT_DPI / 72.0
-            mat = fitz.Matrix(zoom, zoom)
-            target_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
+                painter = QPainter(printer)
+                if not painter.isActive():
+                    QMessageBox.critical(self, "列印失敗", "無法初始化印表機繪圖裝置。")
+                    return
+                zoom = PRINT_DPI / 72.0
+                mat = fitz.Matrix(zoom, zoom)
+                target_rect = printer.pageRect(QPrinter.Unit.DevicePixel)
+                total = len(page_indices)
+                notice.update(f"正在產生列印頁面（0/{total}）...", value=0, maximum=total)
 
-            for i, pno in enumerate(page_indices):
-                if i > 0:
-                    printer.newPage()
-                pix = out_doc.load_page(pno).get_pixmap(matrix=mat, alpha=False)
-                qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
-                scale = min(target_rect.width() / qimg.width(), target_rect.height() / qimg.height())
-                draw_w = qimg.width() * scale
-                draw_h = qimg.height() * scale
-                dx = (target_rect.width() - draw_w) / 2.0
-                dy = (target_rect.height() - draw_h) / 2.0
-                painter.drawImage(QRectF(dx, dy, draw_w, draw_h), qimg)
-            painter.end()
-            self.statusBar().showMessage("已送出列印工作", 5000)
+                canceled = False
+                for i, pno in enumerate(page_indices):
+                    if notice.was_canceled():
+                        canceled = True
+                        break
+                    notice.update(f"正在送出列印（第 {i + 1}/{total} 頁）...", value=i + 1)
+                    if i > 0:
+                        printer.newPage()
+                    pix = out_doc.load_page(pno).get_pixmap(matrix=mat, alpha=False)
+                    qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
+                    scale = min(target_rect.width() / qimg.width(), target_rect.height() / qimg.height())
+                    draw_w = qimg.width() * scale
+                    draw_h = qimg.height() * scale
+                    dx = (target_rect.width() - draw_w) / 2.0
+                    dy = (target_rect.height() - draw_h) / 2.0
+                    painter.drawImage(QRectF(dx, dy, draw_w, draw_h), qimg)
+                if canceled:
+                    printer.abort()
+                    self.statusBar().showMessage("已取消列印", 4000)
+                else:
+                    painter.end()
+                    self.statusBar().showMessage("已送出列印工作", 5000)
         except Exception as exc:
             QMessageBox.critical(self, "列印失敗", f"列印過程發生錯誤：\n{exc}")
         finally:
-            out_doc.close()
+            if out_doc is not None:
+                out_doc.close()
 
     def _save_flattened_pdf(self) -> None:
         if not self.page_states or self.pdf_path is None:
@@ -4773,22 +4995,33 @@ class PDFriendWindow(QMainWindow):
             out_path = out_path.with_suffix(".pdf")
         tmp_path = out_path.with_name(f".{out_path.name}.tmp")
         try:
-            out_doc = self._build_output_document()
-            if self.chk_rasterize.isChecked():
-                flat_doc = fitz.open()
-                zoom = RASTERIZE_DPI / 72.0
-                mat = fitz.Matrix(zoom, zoom)
-                for pno in range(out_doc.page_count):
-                    src_page = out_doc.load_page(pno)
-                    pix = src_page.get_pixmap(matrix=mat, alpha=False)
-                    new_page = flat_doc.new_page(width=src_page.rect.width, height=src_page.rect.height)
-                    new_page.insert_image(new_page.rect, stream=pix.tobytes("png"))
-                out_doc.close()
-                flat_doc.save(str(tmp_path), garbage=4, deflate=True)
-                flat_doc.close()
-            else:
-                out_doc.save(str(tmp_path), garbage=4, deflate=True)
-                out_doc.close()
+            with self._busy_notice(
+                "正在建置壓平 PDF...",
+                progress_title="儲存壓平 PDF",
+                total=0,
+                cancelable=False,
+            ) as notice:
+                out_doc = self._build_output_document()
+                if self.chk_rasterize.isChecked():
+                    flat_doc = fitz.open()
+                    zoom = RASTERIZE_DPI / 72.0
+                    mat = fitz.Matrix(zoom, zoom)
+                    total = out_doc.page_count
+                    notice.update(f"正在點陣化頁面（0/{total}）...", value=0, maximum=total)
+                    for pno in range(total):
+                        notice.update(f"正在點陣化頁面（{pno + 1}/{total}）...", value=pno + 1)
+                        src_page = out_doc.load_page(pno)
+                        pix = src_page.get_pixmap(matrix=mat, alpha=False)
+                        new_page = flat_doc.new_page(width=src_page.rect.width, height=src_page.rect.height)
+                        new_page.insert_image(new_page.rect, stream=pix.tobytes("png"))
+                    out_doc.close()
+                    notice.update("正在寫入檔案...", value=total, maximum=0)
+                    flat_doc.save(str(tmp_path), garbage=4, deflate=True)
+                    flat_doc.close()
+                else:
+                    notice.update("正在寫入壓平 PDF 檔案...")
+                    out_doc.save(str(tmp_path), garbage=4, deflate=True)
+                    out_doc.close()
 
             # Close any source doc pointing to out_path before replacing
             reopen_main = out_path.resolve() == self.pdf_path.resolve()
@@ -5471,17 +5704,34 @@ class PDFriendWindow(QMainWindow):
             out_path = out_path.with_suffix(".md")
 
         try:
-            out_doc = self._build_output_document()
-            try:
-                body_size = self._estimate_body_font_size(out_doc)
-                raw_pages_items: list[list[tuple[tuple[float, float, float, float], str]]] = []
-                page_heights: list[float] = []
-                for pno in range(out_doc.page_count):
-                    page = out_doc.load_page(pno)
-                    raw_pages_items.append(self._page_to_markdown_items(page, body_size))
-                    page_heights.append(float(page.rect.height) if page.rect else 0.0)
-            finally:
-                out_doc.close()
+            canceled = False
+            with self._busy_notice(
+                "正在分析文件結構...",
+                progress_title="匯出 Markdown",
+                total=0,
+                cancelable=True,
+            ) as notice:
+                out_doc = self._build_output_document()
+                try:
+                    total = out_doc.page_count
+                    body_size = self._estimate_body_font_size(out_doc)
+                    raw_pages_items: list[list[tuple[tuple[float, float, float, float], str]]] = []
+                    page_heights: list[float] = []
+                    notice.update(f"正在擷取文字與表格（0/{total}）...", value=0, maximum=total)
+                    for pno in range(total):
+                        if notice.was_canceled():
+                            canceled = True
+                            break
+                        notice.update(f"正在匯出 Markdown（第 {pno + 1}/{total} 頁）...", value=pno + 1)
+                        page = out_doc.load_page(pno)
+                        raw_pages_items.append(self._page_to_markdown_items(page, body_size))
+                        page_heights.append(float(page.rect.height) if page.rect else 0.0)
+                finally:
+                    out_doc.close()
+
+            if canceled:
+                self.statusBar().showMessage("已取消匯出 Markdown", 4000)
+                return
 
             cleaned_pages = _strip_headers_footers(raw_pages_items, page_heights)
             pages_md = [
