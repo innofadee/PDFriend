@@ -1469,6 +1469,27 @@ def _join_vision_markdown_chunks(chunks: list[str]) -> str:
     return "".join(out) + "\n"
 
 
+def _parse_page_range_spec(spec: str, total_pages: int) -> list[int]:
+    """Parse 1-based page range strings like '1-3, 5' into sorted unique 0-based indices."""
+    indices: set[int] = set()
+    for part in re.split(r"[,，\s]+", spec.strip()):
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            if len(bounds) == 2 and bounds[0].isdigit() and bounds[1].isdigit():
+                lo, hi = int(bounds[0]), int(bounds[1])
+                if lo > hi:
+                    lo, hi = hi, lo
+                for p in range(max(1, lo), min(total_pages, hi) + 1):
+                    indices.add(p - 1)
+        elif part.isdigit():
+            p = int(part)
+            if 1 <= p <= total_pages:
+                indices.add(p - 1)
+    return sorted(indices)
+
+
 def _describe_ollama_model(model_name: str) -> str:
     """Return a concise Traditional Chinese usage hint for common local Vision models."""
     low = model_name.strip().lower()
@@ -1556,6 +1577,7 @@ class AiVisionExportWorker(QThread):
         self.model = model
         self.base_url = base_url
         self.out_path = out_path
+        self.completed_chunks = 0
 
     def run(self) -> None:
         total = len(self.page_images)
@@ -1568,6 +1590,7 @@ class AiVisionExportWorker(QThread):
                 md = _call_vision_markdown(png_bytes, self.model, self.base_url)
                 if md:
                     chunks.append(md)
+                    self.completed_chunks = len(chunks)
                     if self.out_path is not None:
                         self.out_path.write_text(
                             _join_vision_markdown_chunks(chunks), encoding="utf-8"
@@ -3107,7 +3130,9 @@ class PDFriendWindow(QMainWindow):
         tb_file.addWidget(self.btn_auto_crop)
 
         self.btn_ocr = QPushButton("OCR")
-        self.btn_ocr.setToolTip("使用 Tesseract OCR 辨識掃描頁面並寫入隱形文字層（支援單頁或全部頁面）")
+        self.btn_ocr.setToolTip(
+            "使用 Tesseract OCR 寫入可搜尋 PDF 隱形文字層（若需高精度轉寫為 Markdown，請使用「匯出 MD」的 Ollama Vision）"
+        )
         self.btn_ocr.clicked.connect(self._run_ocr_dialog)
         tb_file.addWidget(self.btn_ocr)
 
@@ -5536,12 +5561,26 @@ class PDFriendWindow(QMainWindow):
         layout.addWidget(radio_cur)
         layout.addWidget(radio_all)
 
+        btn_go_ai = QPushButton("改用 Ollama Vision 匯出高品質 Markdown...")
+        btn_go_ai.setToolTip("不修改原 PDF，直接以本機 Ollama Vision 模型將頁面轉寫為繁體中文 Markdown")
+        switch_to_ai = False
+
+        def on_go_ai() -> None:
+            nonlocal switch_to_ai
+            switch_to_ai = True
+            dlg.reject()
+
+        btn_go_ai.clicked.connect(on_go_ai)
+        layout.addWidget(btn_go_ai)
+
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(dlg.accept)
         btns.rejected.connect(dlg.reject)
         layout.addWidget(btns)
 
         if dlg.exec() != QDialog.DialogCode.Accepted:
+            if switch_to_ai:
+                QTimer.singleShot(0, self._export_markdown)
             return
 
         lang = edit_lang.text().strip() or "eng"
@@ -5961,7 +6000,8 @@ class PDFriendWindow(QMainWindow):
         ai_form.addLayout(row)
         lbl_model_advice = QLabel(_describe_ollama_model(combo_model.currentText()))
         lbl_model_advice.setWordWrap(True)
-        lbl_model_advice.setStyleSheet("color: #666; font-size: 12px;")
+        advice_color = "#4B5563" if self._theme == "light" else "#9CA3AF"
+        lbl_model_advice.setStyleSheet(f"color: {advice_color}; font-size: 12px;")
         combo_model.currentTextChanged.connect(
             lambda txt: lbl_model_advice.setText(_describe_ollama_model(txt))
         )
@@ -5978,6 +6018,27 @@ class PDFriendWindow(QMainWindow):
         ai_box.setEnabled(radio_ai.isChecked())
         radio_ai.toggled.connect(ai_box.setEnabled)
 
+        total_pages = len(self.page_states)
+        range_box = QWidget(dlg)
+        range_layout = QVBoxLayout(range_box)
+        range_layout.setContentsMargins(0, 6, 0, 2)
+        radio_pg_all = QRadioButton(f"全部頁面（共 {total_pages} 頁）")
+        radio_pg_cur = QRadioButton(f"僅目前頁面（第 {self.current_page_idx + 1} 頁）")
+        radio_pg_custom = QRadioButton("指定頁碼：")
+        edit_pg_custom = QLineEdit(f"1-{min(2, total_pages)}")
+        edit_pg_custom.setPlaceholderText("例如 1-2, 4")
+        edit_pg_custom.setEnabled(False)
+        radio_pg_custom.toggled.connect(edit_pg_custom.setEnabled)
+        radio_pg_all.setChecked(True)
+
+        range_layout.addWidget(radio_pg_all)
+        range_layout.addWidget(radio_pg_cur)
+        row_custom = QHBoxLayout()
+        row_custom.addWidget(radio_pg_custom)
+        row_custom.addWidget(edit_pg_custom, 1)
+        range_layout.addLayout(row_custom)
+        layout.addWidget(range_box)
+
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(dlg.accept)
         btns.rejected.connect(dlg.reject)
@@ -5985,6 +6046,16 @@ class PDFriendWindow(QMainWindow):
 
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
+
+        if radio_pg_cur.isChecked():
+            target_indices = [self.current_page_idx]
+        elif radio_pg_custom.isChecked():
+            target_indices = _parse_page_range_spec(edit_pg_custom.text(), total_pages)
+            if not target_indices:
+                QMessageBox.warning(self, "頁碼格式無效", f"請輸入有效的頁碼範圍（1–{total_pages}）。")
+                return
+        else:
+            target_indices = list(range(total_pages))
 
         use_ai = radio_ai.isChecked()
         self._settings.setValue("md_export_mode", "ai" if use_ai else "local")
@@ -6004,11 +6075,11 @@ class PDFriendWindow(QMainWindow):
             out_path = out_path.with_suffix(".md")
 
         if use_ai:
-            model = combo_model.currentText().strip() or "gemma4:latest"
+            model = combo_model.currentText().strip() or "qwen2.5vl:7b"
             split_spreads = chk_split.isChecked()
             self._settings.setValue("md_ollama_model", model)
             self._settings.setValue("md_ai_split_spreads", split_spreads)
-            self._start_ai_vision_export(out_path, model, base_url, split_spreads)
+            self._start_ai_vision_export(out_path, model, base_url, split_spreads, target_indices)
             return
 
         try:
@@ -6021,16 +6092,16 @@ class PDFriendWindow(QMainWindow):
             ) as notice:
                 out_doc = self._build_output_document()
                 try:
-                    total = out_doc.page_count
+                    total = len(target_indices)
                     body_size = self._estimate_body_font_size(out_doc)
                     raw_pages_items: list[list[tuple[tuple[float, float, float, float], str]]] = []
                     page_heights: list[float] = []
                     notice.update(f"正在擷取文字與表格（0/{total}）...", value=0, maximum=total)
-                    for pno in range(total):
+                    for step, pno in enumerate(target_indices):
                         if notice.was_canceled():
                             canceled = True
                             break
-                        notice.update(f"正在匯出 Markdown（第 {pno + 1}/{total} 頁）...", value=pno + 1)
+                        notice.update(f"正在匯出 Markdown（第 {pno + 1} 頁，{step + 1}/{total}）...", value=step + 1)
                         page = out_doc.load_page(pno)
                         raw_pages_items.append(self._page_to_markdown_items(page, body_size))
                         page_heights.append(float(page.rect.height) if page.rect else 0.0)
@@ -6070,10 +6141,13 @@ class PDFriendWindow(QMainWindow):
         model: str,
         base_url: str,
         split_spreads: bool,
+        target_indices: list[int] | None = None,
     ) -> None:
         render_scale = 150.0 / 72.0
+        indices = target_indices if target_indices is not None else list(range(len(self.page_states)))
         page_images: list[tuple[int, str, bytes]] = []
-        for idx, st in enumerate(self.page_states):
+        for idx in indices:
+            st = self.page_states[idx]
             qimg = self._render_state_qimage(st, render_scale)
             if split_spreads and qimg.width() > qimg.height() * 1.1:
                 mid = qimg.width() // 2
@@ -6098,7 +6172,18 @@ class PDFriendWindow(QMainWindow):
 
         worker = AiVisionExportWorker(page_images, model, base_url, out_path=out_path)
         self._ai_worker = worker
-        progress_dlg.canceled.connect(worker.requestInterruption)
+
+        def on_canceled() -> None:
+            worker.requestInterruption()
+            if worker.completed_chunks > 0:
+                self.statusBar().showMessage(f"已取消，前 {worker.completed_chunks} 張頁面已保留：{out_path}", 8000)
+                QMessageBox.information(
+                    self,
+                    "已取消匯出",
+                    f"已中止後續辨識，已完成的前 {worker.completed_chunks} 張頁面已保留於：\n{out_path}",
+                )
+
+        progress_dlg.canceled.connect(on_canceled)
         worker.progress.connect(
             lambda cur, tot, msg: (
                 progress_dlg.setMaximum(max(1, tot)),
