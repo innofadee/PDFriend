@@ -92,7 +92,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 GITHUB_REPO = "innofadee/PDFriend"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -6823,13 +6823,140 @@ class PDFriendWindow(QMainWindow):
         worker.start()
 
 
+def _cli_export_vision_md(
+    pdf_paths: list[str],
+    model: str | None = None,
+    split_spreads: bool = True,
+) -> int:
+    """Headless CLI: transcribe one or more PDFs to adjacent .md files using local Ollama Vision."""
+    base_url = _ollama_base_url()
+    if not model:
+        installed = _list_ollama_models(base_url)
+        if "qwen3-vl:8b-instruct" in installed:
+            model = "qwen3-vl:8b-instruct"
+        elif "qwen3-vl:4b-instruct" in installed:
+            model = "qwen3-vl:4b-instruct"
+        elif installed:
+            model = installed[0]
+        else:
+            model = "qwen3-vl:8b-instruct"
+
+    scale = 120.0 / 72.0
+    exit_code = 0
+    for raw_path in pdf_paths:
+        pdf_path = Path(raw_path).expanduser().resolve()
+        if not pdf_path.is_file():
+            print(f"[跳過] 找不到檔案：{pdf_path}", flush=True)
+            exit_code = 1
+            continue
+        out_path = pdf_path.with_suffix(".md")
+        print(f"\n==> {pdf_path.name} -> {out_path.name}（模型：{model}）", flush=True)
+        doc = fitz.open(str(pdf_path))
+        page_images: list[tuple[str, bytes]] = []
+        skipped_blank = 0
+        try:
+            mat = fitz.Matrix(scale, scale)
+            for idx in range(len(doc)):
+                page = doc.load_page(idx)
+                pix = page.get_pixmap(matrix=mat, colorspace=fitz.csRGB, alpha=False)
+                qimg = QImage(
+                    pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
+                ).copy()
+                if split_spreads and qimg.width() > qimg.height() * 1.1:
+                    mid = qimg.width() // 2
+                    parts = (
+                        (f"第 {idx + 1} 頁（左頁）", qimg.copy(0, 0, mid, qimg.height())),
+                        (f"第 {idx + 1} 頁（右頁）", qimg.copy(mid, 0, qimg.width() - mid, qimg.height())),
+                    )
+                else:
+                    parts = ((f"第 {idx + 1} 頁", qimg),)
+                for label, raw_part in parts:
+                    if _is_blank_vision_qimage(raw_part):
+                        skipped_blank += 1
+                        continue
+                    proc = _preprocess_vision_qimage(raw_part)
+                    buf = QBuffer()
+                    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                    proc.save(buf, "JPG", 85)
+                    page_images.append((label, bytes(buf.data())))
+        finally:
+            doc.close()
+
+        if skipped_blank:
+            print(f"  已自動略過 {skipped_blank} 個空白／純雜訊半頁", flush=True)
+        if not page_images:
+            out_path.write_text("", encoding="utf-8")
+            print(f"  [完成] 無文字內容，已輸出空白檔：{out_path}", flush=True)
+            continue
+
+        chunks: list[str] = []
+        total = len(page_images)
+        try:
+            for i, (label, img_bytes) in enumerate(page_images):
+                print(f"  [{i + 1}/{total}] 辨識 {label}...", end="", flush=True)
+                md = _call_vision_markdown(
+                    img_bytes,
+                    model,
+                    base_url,
+                    on_progress=lambda _n: print(".", end="", flush=True),
+                )
+                print(f" 完成（{len(md)} 字）", flush=True)
+                if md:
+                    chunks.append(md)
+                    out_path.write_text(_join_vision_markdown_chunks(chunks), encoding="utf-8")
+        except KeyboardInterrupt:
+            print(f"\n  [已中止] 已完成的前 {len(chunks)} 張頁面保留於：{out_path}", flush=True)
+            return 130
+        except Exception as exc:
+            print(f"\n  [失敗] {exc}", flush=True)
+            exit_code = 1
+            continue
+
+        final_md = _join_vision_markdown_chunks(chunks)
+        out_path.write_text(final_md, encoding="utf-8")
+        suspect_refs = _find_suspicious_bible_refs(final_md)
+        print(f"  [完成] 已匯出：{out_path}", flush=True)
+        if suspect_refs:
+            preview = "、".join(suspect_refs[:10])
+            more = f" 等 {len(suspect_refs)} 處" if len(suspect_refs) > 10 else ""
+            print(f"  [提醒] 建議複核經文出處：{preview}{more}", flush=True)
+    return exit_code
+
+
 def main() -> int:
+    args = sys.argv[1:]
+    if "--ocr-md" in args:
+        model: str | None = None
+        split_spreads = True
+        pdf_args: list[str] = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--ocr-md":
+                i += 1
+            elif arg == "--no-split":
+                split_spreads = False
+                i += 1
+            elif arg == "--model" and i + 1 < len(args):
+                model = args[i + 1]
+                i += 2
+            elif arg.startswith("--model="):
+                model = arg.split("=", 1)[1]
+                i += 1
+            else:
+                pdf_args.append(arg)
+                i += 1
+        if not pdf_args:
+            print("用法：pdfriend --ocr-md [--model MODEL] [--no-split] <file.pdf ...>")
+            return 2
+        return _cli_export_vision_md(pdf_args, model=model, split_spreads=split_spreads)
+
     app = QApplication(sys.argv)
     app.setApplicationName("PDFriend")
     app.setApplicationDisplayName("PDFriend")
     app.setDesktopFileName("pdfriend")
     app.setWindowIcon(make_app_icon())
-    win = PDFriendWindow(sys.argv[1:])
+    win = PDFriendWindow(args)
     win.show()
     return app.exec()
 
