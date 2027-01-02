@@ -92,7 +92,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 GITHUB_REPO = "innofadee/PDFriend"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1959,22 +1959,119 @@ def _list_ollama_models(base_url: str | None = None, timeout_sec: int = 3) -> li
         return []
 
 
+def _preprocess_vision_qimage(qimg: QImage, pad_px: int = 12, white_thresh: int = 235) -> QImage:
+    """Convert a page QImage to grayscale and trim empty white margins or solid dark borders."""
+    if qimg.isNull() or qimg.width() <= 4 or qimg.height() <= 4:
+        return qimg
+    gray = qimg.convertToFormat(QImage.Format.Format_Grayscale8)
+    w, h = gray.width(), gray.height()
+    bpl = gray.bytesPerLine()
+    raw = gray.constBits()
+    buf = bytes(raw) if not isinstance(raw, (bytes, bytearray, memoryview)) else raw
+
+    def row_has_ink(y: int) -> bool:
+        off = y * bpl
+        row = buf[off : off + w]
+        ink = 0
+        for v in row:
+            if v < white_thresh:
+                ink += 1
+        if ink == 0 or ink > w * 0.90:
+            return False
+        return ink >= max(6, int(w * 0.01))
+
+    def col_has_ink(x: int) -> bool:
+        ink = 0
+        for y in range(0, h, 2):
+            if buf[y * bpl + x] < white_thresh:
+                ink += 1
+        rows = (h + 1) // 2
+        if ink == 0 or ink > rows * 0.90:
+            return False
+        return ink >= max(6, int(rows * 0.01))
+
+    top = 0
+    while top < h - 1 and not row_has_ink(top):
+        top += 1
+    bottom = h - 1
+    while bottom > top and not row_has_ink(bottom):
+        bottom -= 1
+    left = 0
+    while left < w - 1 and not col_has_ink(left):
+        left += 1
+    right = w - 1
+    while right > left and not col_has_ink(right):
+        right -= 1
+
+    if right <= left or bottom <= top:
+        return gray
+    x0 = max(0, left - pad_px)
+    y0 = max(0, top - pad_px)
+    x1 = min(w, right + 1 + pad_px)
+    y1 = min(h, bottom + 1 + pad_px)
+    return gray.copy(x0, y0, x1 - x0, y1 - y0)
+
+
+def _is_blank_vision_qimage(qimg: QImage, dark_thresh: int = 180) -> bool:
+    """Return True if a page/half-page contains only empty paper or outer scanner borders."""
+    if qimg.isNull() or qimg.width() <= 8 or qimg.height() <= 8:
+        return True
+    gray = qimg.convertToFormat(QImage.Format.Format_Grayscale8)
+    w, h = gray.width(), gray.height()
+    bpl = gray.bytesPerLine()
+    raw = gray.constBits()
+    buf = bytes(raw) if not isinstance(raw, (bytes, bytearray, memoryview)) else raw
+
+    x0 = int(w * 0.22)
+    x1 = int(w * 0.78)
+    y0 = int(h * 0.06)
+    y1 = int(h * 0.94)
+    if x1 <= x0 or y1 <= y0:
+        return False
+
+    dark = 0
+    total = 0
+    for y in range(y0, y1, 2):
+        off = y * bpl
+        for x in range(x0, x1, 2):
+            total += 1
+            if buf[off + x] < dark_thresh:
+                dark += 1
+    if total == 0:
+        return True
+    return (dark / total) < 0.001
+
+
+def _has_repetition_loop(text: str, window: int = 40, min_repeats: int = 6) -> bool:
+    """Return True if the tail of text is stuck repeating the same phrase."""
+    if len(text) < window * min_repeats:
+        return False
+    tail = text[-window:]
+    if not tail.strip():
+        return False
+    return text.endswith(tail * min_repeats)
+
+
 def _call_vision_markdown(
     img_bytes: bytes,
     model: str,
     base_url: str | None = None,
     timeout_sec: int = 600,
+    on_progress=None,
+    should_stop=None,
 ) -> str:
-    """Send a page image to local Ollama /api/chat and return Markdown."""
+    """Send a page image to local Ollama /api/chat (streaming) and return Markdown."""
     b64_img = base64.b64encode(img_bytes).decode("ascii")
     url = f"{(base_url or _ollama_base_url()).rstrip('/')}/api/chat"
     payload = {
         "model": model,
-        "stream": False,
+        "stream": True,
         "think": False,
-        "options": {"temperature": 0.1},
+        "keep_alive": "15m",
+        "options": {"temperature": 0.1, "num_ctx": 4096},
         "messages": [
-            {"role": "user", "content": _VISION_MD_PROMPT, "images": [b64_img]}
+            {"role": "system", "content": _VISION_MD_PROMPT},
+            {"role": "user", "content": "請開始轉寫。", "images": [b64_img]},
         ],
     }
     req = urllib.request.Request(
@@ -1983,13 +2080,31 @@ def _call_vision_markdown(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    parts: list[str] = []
+    char_count = 0
+    last_reported = 0
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    msg = data.get("message")
-    if isinstance(msg, dict):
-        return str(msg.get("content", "")).strip()
-    return ""
+        for raw_line in resp:
+            if should_stop is not None and should_stop():
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            data = json.loads(line)
+            msg = data.get("message")
+            if isinstance(msg, dict):
+                chunk = str(msg.get("content", ""))
+                if chunk:
+                    parts.append(chunk)
+                    char_count += len(chunk)
+                    if on_progress is not None and char_count - last_reported >= 20:
+                        on_progress(char_count)
+                        last_reported = char_count
+                    if char_count >= 240 and _has_repetition_loop("".join(parts[-16:])):
+                        break
+            if data.get("done"):
+                break
+    return "".join(parts).strip()
 
 
 class AiVisionExportWorker(QThread):
@@ -2021,7 +2136,17 @@ class AiVisionExportWorker(QThread):
                 if self.isInterruptionRequested():
                     return
                 self.progress.emit(i, total, f"Ollama 正在辨識 {label}（{i + 1}/{total}）...")
-                md = _call_vision_markdown(png_bytes, self.model, self.base_url)
+                md = _call_vision_markdown(
+                    png_bytes,
+                    self.model,
+                    self.base_url,
+                    on_progress=lambda n, idx=i, lbl=label: self.progress.emit(
+                        idx, total, f"Ollama 正在辨識 {lbl}（{idx + 1}/{total}，已生成 {n} 字）..."
+                    ),
+                    should_stop=self.isInterruptionRequested,
+                )
+                if self.isInterruptionRequested():
+                    return
                 if md:
                     chunks.append(md)
                     self.completed_chunks = len(chunks)
@@ -6577,25 +6702,43 @@ class PDFriendWindow(QMainWindow):
         split_spreads: bool,
         target_indices: list[int] | None = None,
     ) -> None:
-        render_scale = 150.0 / 72.0
+        render_scale = 120.0 / 72.0
         indices = target_indices if target_indices is not None else list(range(len(self.page_states)))
         page_images: list[tuple[int, str, bytes]] = []
+        skipped_blank = 0
         for idx in indices:
             st = self.page_states[idx]
             qimg = self._render_state_qimage(st, render_scale)
             if split_spreads and qimg.width() > qimg.height() * 1.1:
                 mid = qimg.width() // 2
                 for side_name, x0, w in (("左頁", 0, mid), ("右頁", mid, qimg.width() - mid)):
-                    part = qimg.copy(x0, 0, w, qimg.height())
+                    raw_part = qimg.copy(x0, 0, w, qimg.height())
+                    if _is_blank_vision_qimage(raw_part):
+                        skipped_blank += 1
+                        continue
+                    part = _preprocess_vision_qimage(raw_part)
                     buf = QBuffer()
                     buf.open(QIODevice.OpenModeFlag.WriteOnly)
                     part.save(buf, "JPG", 85)
                     page_images.append((idx, f"第 {idx + 1} 頁（{side_name}）", bytes(buf.data())))
             else:
+                if _is_blank_vision_qimage(qimg):
+                    skipped_blank += 1
+                    continue
+                part = _preprocess_vision_qimage(qimg)
                 buf = QBuffer()
                 buf.open(QIODevice.OpenModeFlag.WriteOnly)
-                qimg.save(buf, "JPG", 85)
+                part.save(buf, "JPG", 85)
                 page_images.append((idx, f"第 {idx + 1} 頁", bytes(buf.data())))
+
+        if not page_images:
+            out_path.write_text("", encoding="utf-8")
+            self.statusBar().showMessage(f"已略過 {skipped_blank} 個空白頁面，未執行 AI Vision", 6000)
+            QMessageBox.information(self, "匯出完成", f"所選頁面皆為空白或僅含掃描邊框，已輸出空白檔案：\n{out_path}")
+            return
+
+        if skipped_blank > 0:
+            self.statusBar().showMessage(f"已自動略過 {skipped_blank} 個空白／純雜訊半頁", 5000)
 
         progress_dlg = QProgressDialog("正在連線至本機 Ollama...", "取消", 0, len(page_images), self)
         progress_dlg.setWindowTitle("Ollama Vision 匯出 Markdown")
