@@ -92,7 +92,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO = "innofadee/PDFriend"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1089,6 +1089,59 @@ _PAGE_NUM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CHAPTER_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"第\s*[一二三四五六七八九十百千萬零〇\d]+\s*[章節篇回部講課]\s*[：:|｜·•\-–—]?\s*"
+    r"|(?:chapter|ch\.?|part|section)\s+[ivxlcdm\d]+\s*[:|·•\-–—]?\s*"
+    r")",
+    re.IGNORECASE,
+)
+
+_PAGE_TAGGED_HEADER_LEAD_RE = re.compile(r"^\d{1,4}\s*[|｜/·•—–]\s*\S.+$")
+_PAGE_TAGGED_HEADER_TRAIL_RE = re.compile(r"^.*\S\s*[|｜/·•—–]\s*\d{1,4}$")
+_CHAPTER_WITH_TRAIL_PAGE_RE = re.compile(
+    r"^第\s*[一二三四五六七八九十百千萬零〇\d]+\s*[章節篇回部講課]\s*.+\s+\d{1,4}$"
+)
+_NUMBERED_SECTION_RE = re.compile(r"^\d{1,3}(?:\.\d+)*[.、)]\s+\S")
+
+
+def _strip_md_decor(line: str) -> str:
+    """Strip leading Markdown heading markers and emphasis wrappers from a single line."""
+    s = re.sub(r"^#{1,6}\s+", "", line.strip())
+    s = re.sub(r"^[*_`]+|[*_`]+$", "", s).strip()
+    return s
+
+
+def _is_page_tagged_header(line: str) -> bool:
+    """Return True if line is a standalone page number or a running header carrying a page number."""
+    plain = _strip_md_decor(line)
+    if not plain or len(plain) > 70:
+        return False
+    if plain[-1] in "。！？":
+        return False
+    if _PAGE_NUM_RE.match(plain):
+        return True
+    if _PAGE_TAGGED_HEADER_LEAD_RE.match(plain) or _PAGE_TAGGED_HEADER_TRAIL_RE.match(plain):
+        return True
+    if _CHAPTER_WITH_TRAIL_PAGE_RE.match(plain):
+        return True
+    return False
+
+
+def _running_header_sigs(line: str) -> tuple[str, str]:
+    """Return (full_sig, base_sig) canonical signatures for running header/footer matching."""
+    plain = _strip_md_decor(line)
+    if not plain:
+        return "", ""
+    core = re.sub(r"^\d{1,4}\s*[|｜/·•\-–—]\s*", "", plain)
+    core = re.sub(r"\s*[|｜/·•\-–—]\s*\d{1,4}$", "", core)
+    if _CHAPTER_WITH_TRAIL_PAGE_RE.match(core):
+        core = re.sub(r"\s+\d{1,4}$", "", core)
+    full_sig = re.sub(r"[\s|｜·•\-–—]+", "", core)
+    no_chap = _CHAPTER_PREFIX_RE.sub("", core).strip()
+    base_sig = re.sub(r"[\s|｜·•\-–—]+", "", no_chap)
+    return full_sig, base_sig
+
 
 def _strip_headers_footers(
     pages_items: list[list[tuple[tuple[float, float, float, float], str]]],
@@ -1098,11 +1151,22 @@ def _strip_headers_footers(
     if not pages_items:
         return pages_items
 
-    def _sig(text: str) -> str:
-        return re.sub(r"\d+", "#", text.strip())
+    def _sigs(text: str) -> set[str]:
+        out: set[str] = set()
+        num_sig = re.sub(r"\d+", "#", text.strip())
+        if num_sig:
+            out.add(num_sig)
+        full_sig, base_sig = _running_header_sigs(text)
+        if len(full_sig) >= 3:
+            out.add(full_sig)
+        if len(base_sig) >= 3:
+            out.add(base_sig)
+        return out
 
     top_counts: dict[str, int] = {}
     bot_counts: dict[str, int] = {}
+    confirmed_top: set[str] = set()
+    confirmed_bot: set[str] = set()
     num_pages = len(pages_items)
 
     if num_pages >= 2:
@@ -1115,18 +1179,24 @@ def _strip_headers_footers(
                 clean = txt.strip()
                 if not clean or len(clean) > 100:
                     continue
-                if bbox[3] <= h * 0.12:
-                    seen_top.add(_sig(clean))
-                elif bbox[1] >= h * 0.88:
-                    seen_bot.add(_sig(clean))
+                if bbox[3] <= h * 0.13:
+                    sigs = _sigs(clean)
+                    seen_top.update(sigs)
+                    if _is_page_tagged_header(clean):
+                        confirmed_top.update(sigs)
+                elif bbox[1] >= h * 0.87:
+                    sigs = _sigs(clean)
+                    seen_bot.update(sigs)
+                    if _is_page_tagged_header(clean):
+                        confirmed_bot.update(sigs)
             for s in seen_top:
                 top_counts[s] = top_counts.get(s, 0) + 1
             for s in seen_bot:
                 bot_counts[s] = bot_counts.get(s, 0) + 1
 
-    min_repeat = max(2, num_pages // 2)
-    repeated_top = {s for s, c in top_counts.items() if c >= min_repeat}
-    repeated_bot = {s for s, c in bot_counts.items() if c >= min_repeat}
+    min_repeat = max(2, num_pages // 3)
+    repeated_top = confirmed_top | {s for s, c in top_counts.items() if c >= min_repeat}
+    repeated_bot = confirmed_bot | {s for s, c in bot_counts.items() if c >= min_repeat}
 
     cleaned_pages: list[list[tuple[tuple[float, float, float, float], str]]] = []
     for items, h in zip(pages_items, page_heights):
@@ -1134,13 +1204,13 @@ def _strip_headers_footers(
         for bbox, txt in items:
             clean = txt.strip()
             if h > 0:
-                in_top = bbox[3] <= h * 0.12
-                in_bot = bbox[1] >= h * 0.88
-                if (in_top or in_bot) and _PAGE_NUM_RE.match(clean):
+                in_top = bbox[3] <= h * 0.13
+                in_bot = bbox[1] >= h * 0.87
+                if (in_top or in_bot) and _is_page_tagged_header(clean):
                     continue
-                if in_top and _sig(clean) in repeated_top:
+                if in_top and (_sigs(clean) & repeated_top):
                     continue
-                if in_bot and _sig(clean) in repeated_bot:
+                if in_bot and (_sigs(clean) & repeated_bot):
                     continue
             kept.append((bbox, txt))
         cleaned_pages.append(kept)
@@ -1439,34 +1509,398 @@ class OcrWorker(QThread):
 _VISION_MD_PROMPT = (
     "請將圖片中的書籍／文件頁面精確轉寫為繁體中文 Markdown。\n"
     "規則：\n"
-    "1. 僅輸出正文與標題的 Markdown，不要加上 ```markdown 圍欄或任何多餘解說。\n"
-    "2. 忽略頁眉、頁碼與頁邊掃描陰影雜訊。\n"
-    "3. 依原本層級使用 `#`、`##`、`###` 標題（主標題用 `##`，帶編號小節如 `1.`、`2.` 用 `###` 並務必保留原編號），合理合併同一段落的換行。\n"
-    "4. 保留註腳編號（如 `^80` 或 `[80]`），中文語境下統一使用全形括號 `（）` 與繁體標點符號。"
+    "1. 僅輸出正文與內文標題的 Markdown，不要加上 ```markdown 圍欄或任何多餘解說。\n"
+    "2. 嚴格忽略頁面最上方與最下方的頁眉、頁尾、頁碼、分隔線與掃描邊緣雜訊（例如書名、章名、「第四章｜……」、含「|」或數字的頁眉列，皆完全不要輸出）。\n"
+    "3. 嚴禁將一般正文段落或跨頁延續的第一段加上 `#`／`##`／`###` 標題符號；若本頁沒有任何內文標題，請直接輸出純正文段落。\n"
+    "4. 僅對真正的內文標題使用固定層級：篇名／主標題用 `## `，帶編號小節（如 `1. 引言`、`2. ...`）一律用 `### ` 並務必保留原本編號，子小節用 `#### `。\n"
+    "5. 合理合併同一段落內的視覺換行，保留原本分段；頁首接續上一頁未完句子的文字，直接照原字輸出為一般段落。\n"
+    "6. 保留註腳編號並統一以 `[80]` 格式標示，中文語境下統一使用全形括號 `（）` 與繁體標點符號。"
 )
 
 
-_VISION_PAGE_END_PUNCT = tuple("。！？：；」』”）.!?:;\"')")
+_VISION_SENTENCE_END_CHARS = set("。！？.!?")
+_VISION_CLOSING_CHARS = set("」』”’\"')）】》〉")
+_VISION_CONT_START_CHARS = set("，、；：。！？）」』”,.;:)")
+_VISION_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_TOP_NUMBERED_HEADING_RE = re.compile(r"^\d{1,3}(?:\.(?!\d)|[、)])\s*\S")
+_SUB_NUMBERED_HEADING_RE = re.compile(r"^\d{1,3}\.\d+(?:\.\d+)*\.?\s+\S")
+
+
+def _is_fake_heading_text(text: str) -> bool:
+    """Return True if a Markdown heading's text is actually a body paragraph."""
+    plain = re.sub(r"[*_`]+", "", text).strip()
+    if not plain:
+        return True
+    if "。" in plain:
+        return True
+    if plain[-1] in "，、；,;":
+        return True
+    if re.search(r"[！？!?]\s*[^」』”’\"')）】》〉\s]", plain):
+        return True
+    if plain.count("，") >= 2 or (any(ch in plain for ch in "，；") and len(plain) > 25):
+        return True
+    if re.search(r"[a-z]{3,}\.\s+[A-Z]", plain) and len(plain) > 40:
+        return True
+    cjk_count = sum(1 for ch in plain if _is_cjk_ideograph(ch))
+    non_space = sum(1 for ch in plain if not ch.isspace())
+    if non_space > 0 and (cjk_count / non_space) >= 0.3:
+        return len(plain) > 45
+    return len(plain) > 100
+
+
+def _is_running_header_candidate(line: str) -> bool:
+    """Return True if a top/bottom line could be a book running header or footer."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("- ", "* ", "+ ", "> ", "|", "```")):
+        return False
+    plain = _strip_md_decor(stripped)
+    if not plain or len(plain) > 65:
+        return False
+    if plain[-1] in "。！？，、；,;":
+        return False
+    if "。" in plain or _ends_complete_sentence(plain, allow_colon=False):
+        return False
+    if _NUMBERED_SECTION_RE.match(plain):
+        return False
+    return True
+
+
+def _is_markdown_block_line(line: str) -> bool:
+    """Return True if line begins a structural Markdown block (heading, list, quote, table, code)."""
+    s = line.lstrip()
+    if not s:
+        return False
+    return s.startswith(("#", "- ", "* ", "+ ", "> ", "|", "```")) or bool(
+        _NUMBERED_SECTION_RE.match(s)
+    )
+
+
+def _ends_complete_sentence(line: str, allow_colon: bool = True) -> bool:
+    """Return True if a body line ends with sentence-ending punctuation (ignoring trailing quotes/footnotes)."""
+    s = line.strip()
+    if not s:
+        return True
+    # Strip trailing footnote markers like [87], ^87, ^87^
+    s = re.sub(r"(?:\s*(?:\[\d{1,3}\]|\^\d{1,3}\^?))+$", "", s).strip()
+    if not s:
+        return True
+    if allow_colon and s[-1] in "：:":
+        return True
+    if s[-1] in _VISION_SENTENCE_END_CHARS:
+        return True
+    # Check character immediately before trailing closing quotes (e.g. 「……。」)
+    trimmed = s.rstrip("」』”’\"'")
+    if trimmed and trimmed != s and trimmed[-1] in _VISION_SENTENCE_END_CHARS:
+        return True
+    return False
+
+
+def _clean_vision_markdown_chunk(chunk: str) -> str:
+    """Clean a single Vision Markdown page chunk (code fences, page numbers, fake headings, footnotes)."""
+    text = chunk.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    # Unwrap outer ```markdown ... ``` fence if model added one
+    fence_m = re.match(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", text, re.DOTALL | re.IGNORECASE)
+    if fence_m:
+        text = fence_m.group(1).strip()
+
+    lines = [ln.rstrip() for ln in text.splitlines()]
+
+    # Drop leading/trailing blank lines, horizontal rules, and standalone page numbers
+    while lines and (
+        not lines[0].strip()
+        or _VISION_HR_RE.match(lines[0])
+        or _PAGE_NUM_RE.match(_strip_md_decor(lines[0]))
+    ):
+        lines.pop(0)
+    while lines and (
+        not lines[-1].strip()
+        or _VISION_HR_RE.match(lines[-1])
+        or _PAGE_NUM_RE.match(_strip_md_decor(lines[-1]))
+    ):
+        lines.pop()
+
+    out_lines: list[str] = []
+    in_code = False
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            out_lines.append(ln)
+            continue
+        if in_code:
+            out_lines.append(ln)
+            continue
+        # Fix common double-period typo after closing CJK quote (e.g. 「……。」。 -> 「……。」)
+        ln = re.sub(r"([。！？][」』”])。", r"\1", ln)
+        # Normalize bare caret footnotes (e.g. 。^80 -> 。[80]) while leaving ^80^ intact
+        ln = re.sub(
+            r"(?<=[。！？，；：）」』”\u4e00-\u9fff])\s*\^(\d{1,3})\b(?!\^)",
+            r"[\1]",
+            ln,
+        )
+        # Demote fake headings that are actually body paragraphs
+        hm = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+        if hm and _is_fake_heading_text(hm.group(2)):
+            ln = hm.group(2).strip()
+        out_lines.append(ln)
+
+    cleaned = "\n".join(out_lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def _strip_vision_running_headers_footers(chunks: list[str]) -> list[str]:
+    """Detect and strip running headers/footers across Vision Markdown page chunks."""
+    if not chunks:
+        return []
+
+    split_chunks: list[list[str]] = [c.splitlines() for c in chunks]
+
+    def _first_nonempty_idx(lines: list[str]) -> int | None:
+        for idx, ln in enumerate(lines):
+            if ln.strip():
+                return idx
+        return None
+
+    def _last_nonempty_idx(lines: list[str]) -> int | None:
+        for idx in range(len(lines) - 1, -1, -1):
+            if lines[idx].strip():
+                return idx
+        return None
+
+    def _next_nonempty_idx(lines: list[str], start: int) -> int | None:
+        for idx in range(start + 1, len(lines)):
+            if lines[idx].strip():
+                return idx
+        return None
+
+    def _sig_set(line: str) -> set[str]:
+        full_sig, base_sig = _running_header_sigs(line)
+        s: set[str] = set()
+        if len(full_sig) >= 2:
+            s.add(full_sig)
+        if len(base_sig) >= 3:
+            s.add(base_sig)
+        return s
+
+    top_counts: dict[str, int] = {}
+    bot_counts: dict[str, int] = {}
+    confirmed_top: set[str] = set()
+    confirmed_bot: set[str] = set()
+
+    # Pass 1: gather repeated and page-number-tagged running headers/footers
+    for lines in split_chunks:
+        fi = _first_nonempty_idx(lines)
+        if fi is not None:
+            top_line = lines[fi]
+            if _is_page_tagged_header(top_line):
+                confirmed_top.update(_sig_set(top_line))
+            elif _is_running_header_candidate(top_line):
+                for s in _sig_set(top_line):
+                    top_counts[s] = top_counts.get(s, 0) + 1
+        li = _last_nonempty_idx(lines)
+        if li is not None and li != fi:
+            bot_line = lines[li]
+            if _is_page_tagged_header(bot_line):
+                confirmed_bot.update(_sig_set(bot_line))
+            elif _is_running_header_candidate(bot_line):
+                for s in _sig_set(bot_line):
+                    bot_counts[s] = bot_counts.get(s, 0) + 1
+
+    confirmed_top.update(s for s, c in top_counts.items() if c >= 2)
+    confirmed_bot.update(s for s, c in bot_counts.items() if c >= 2)
+
+    # Pass 2: detect running header sandwiched mid-sentence across a page break
+    mid_sentence_strip: set[int] = set()
+    for i in range(1, len(split_chunks)):
+        prev_lines = split_chunks[i - 1]
+        curr_lines = split_chunks[i]
+        p_li = _last_nonempty_idx(prev_lines)
+        c_fi = _first_nonempty_idx(curr_lines)
+        if p_li is None or c_fi is None:
+            continue
+        prev_last = prev_lines[p_li].strip()
+        if _is_markdown_block_line(prev_last) or _ends_complete_sentence(prev_last, allow_colon=True):
+            continue
+        top_line = curr_lines[c_fi].strip()
+        c_ni = _next_nonempty_idx(curr_lines, c_fi)
+        if c_ni is None:
+            continue
+        next_line = curr_lines[c_ni].strip()
+        if _is_markdown_block_line(next_line):
+            continue
+        is_standalone_or_heading = top_line.startswith("#") or (c_ni - c_fi) >= 2
+        if is_standalone_or_heading and (
+            _is_page_tagged_header(top_line) or _is_running_header_candidate(top_line)
+        ):
+            mid_sentence_strip.add(i)
+            confirmed_top.update(_sig_set(top_line))
+
+    # Pass 3: strip confirmed headers/footers from each chunk
+    cleaned_chunks: list[str] = []
+    for idx, lines in enumerate(split_chunks):
+        work = list(lines)
+        stripped_once = False
+        while work:
+            fi = _first_nonempty_idx(work)
+            if fi is None:
+                work.clear()
+                break
+            top_line = work[fi]
+            has_more = _next_nonempty_idx(work, fi) is not None
+            is_match = (
+                _is_page_tagged_header(top_line)
+                or (idx in mid_sentence_strip and not stripped_once)
+                or (_is_running_header_candidate(top_line) and bool(_sig_set(top_line) & confirmed_top))
+            )
+            if is_match and (has_more or _PAGE_NUM_RE.match(_strip_md_decor(top_line))):
+                work = work[fi + 1 :]
+                stripped_once = True
+            else:
+                break
+
+        while work:
+            li = _last_nonempty_idx(work)
+            if li is None:
+                work.clear()
+                break
+            bot_line = work[li]
+            fi = _first_nonempty_idx(work)
+            has_more = fi is not None and fi < li
+            is_match = _is_page_tagged_header(bot_line) or (
+                _is_running_header_candidate(bot_line) and bool(_sig_set(bot_line) & confirmed_bot)
+            )
+            if is_match and (has_more or _PAGE_NUM_RE.match(_strip_md_decor(bot_line))):
+                work = work[:li]
+            else:
+                break
+
+        chunk_text = re.sub(r"\n{3,}", "\n\n", "\n".join(work)).strip()
+        if chunk_text:
+            cleaned_chunks.append(chunk_text)
+    return cleaned_chunks
+
+
+def _normalize_vision_headings(md: str) -> str:
+    """Normalize inconsistent heading levels produced independently across Vision pages."""
+    lines = md.splitlines()
+    headings: list[tuple[int, int, str]] = []  # (line_idx, level, text)
+    in_code = False
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+)$", s)
+        if m:
+            headings.append((idx, len(m.group(1)), m.group(2).strip()))
+
+    if not headings:
+        return md
+
+    levels = [lvl for _idx, lvl, _txt in headings]
+    top_num_positions = [
+        pos for pos, (_idx, _lvl, txt) in enumerate(headings) if _TOP_NUMBERED_HEADING_RE.match(txt)
+    ]
+
+    if len(top_num_positions) >= 2:
+        first_num_pos = top_num_positions[0]
+        preceding_unnumbered = [
+            pos for pos in range(first_num_pos) if not _TOP_NUMBERED_HEADING_RE.match(headings[pos][2])
+        ]
+        if preceding_unnumbered:
+            target_num_level = 3
+            min_pre_lvl = min(levels[pos] for pos in preceding_unnumbered)
+            for pos in preceding_unnumbered:
+                if levels[pos] == min_pre_lvl:
+                    levels[pos] = 2
+        else:
+            freq: dict[int, int] = {}
+            for pos in top_num_positions:
+                freq[levels[pos]] = freq.get(levels[pos], 0) + 1
+            target_num_level = max(freq.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+            if target_num_level > 3:
+                target_num_level = 3
+
+        for pos in top_num_positions:
+            levels[pos] = target_num_level
+        for pos, (_idx, _lvl, txt) in enumerate(headings):
+            if _SUB_NUMBERED_HEADING_RE.match(txt):
+                levels[pos] = min(6, target_num_level + 1)
+
+    # Shift up if every heading in the document is ### or deeper
+    min_level = min(levels)
+    if min_level > 2:
+        shift = min_level - 2
+        levels = [max(1, lvl - shift) for lvl in levels]
+
+    # Prevent heading levels from jumping down more than 1 level at a time
+    for pos in range(1, len(levels)):
+        if levels[pos] > levels[pos - 1] + 1:
+            levels[pos] = levels[pos - 1] + 1
+
+    for (line_idx, _old_lvl, txt), new_lvl in zip(headings, levels):
+        lines[line_idx] = f"{'#' * new_lvl} {txt}"
+
+    return "\n".join(lines)
 
 
 def _join_vision_markdown_chunks(chunks: list[str]) -> str:
-    """Join per-page Vision Markdown chunks, merging split sentences across page breaks."""
-    cleaned = [c.strip() for c in chunks if c and c.strip()]
+    """Clean, strip running headers, merge split sentences across page breaks, and normalize headings."""
+    cleaned = [_clean_vision_markdown_chunk(c) for c in chunks if c and c.strip()]
+    cleaned = [c for c in cleaned if c]
+    cleaned = _strip_vision_running_headers_footers(cleaned)
     if not cleaned:
         return ""
+
     out = [cleaned[0]]
     for nxt in cleaned[1:]:
         prev = out[-1]
-        first_line = nxt.lstrip().splitlines()[0] if nxt.strip() else ""
-        nxt_is_block = first_line.startswith(("#", "- ", "* ", "> ")) or bool(
-            re.match(r"^\d+[.)]\s+", first_line)
-        )
-        if prev and not prev.endswith(_VISION_PAGE_END_PUNCT) and not nxt_is_block:
-            sep = " " if (ord(prev[-1]) < 128 and ord(nxt[0]) < 128) else ""
-            out[-1] = f"{prev}{sep}{nxt}"
+        prev_lines = [ln for ln in prev.splitlines() if ln.strip()]
+        nxt_lines = [ln for ln in nxt.splitlines() if ln.strip()]
+        if not prev_lines or not nxt_lines:
+            out.append(f"\n\n{nxt}")
+            continue
+        prev_last = prev_lines[-1].strip()
+        nxt_first = nxt_lines[0].strip()
+
+        prev_is_block = _is_markdown_block_line(prev_last)
+        nxt_is_block = _is_markdown_block_line(nxt_first)
+        nxt_starts_cont = bool(nxt_first) and nxt_first[0] in _VISION_CONT_START_CHARS
+        prev_incomplete = not _ends_complete_sentence(prev_last, allow_colon=True)
+
+        if not prev_is_block and not nxt_is_block and (prev_incomplete or nxt_starts_cont):
+            if (
+                prev.endswith("-")
+                and len(prev) >= 2
+                and prev[-2].isalpha()
+                and ord(prev[-2]) < 128
+                and nxt[0].islower()
+            ):
+                out[-1] = f"{prev[:-1]}{nxt}"
+            else:
+                sep = (
+                    " "
+                    if (
+                        ord(prev[-1]) < 128
+                        and ord(nxt[0]) < 128
+                        and prev[-1].isalnum()
+                        and nxt[0].isalnum()
+                    )
+                    else ""
+                )
+                out[-1] = f"{prev}{sep}{nxt}"
         else:
-            out.append(f"\n\n---\n\n{nxt}")
-    return "".join(out) + "\n"
+            out.append(f"\n\n{nxt}")
+
+    joined = _normalize_vision_headings("".join(out))
+    return joined.rstrip() + "\n"
 
 
 def _parse_page_range_spec(spec: str, total_pages: int) -> list[int]:
