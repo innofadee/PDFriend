@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import datetime
 import json
@@ -918,6 +919,26 @@ def _is_valid_markdown_table(table_data: list[list[str | None]]) -> bool:
     return (non_empty / total_cells) >= 0.25
 
 
+def _is_ocr_font(font_name: str) -> bool:
+    """Return True if font_name looks like an invisible OCR glyphless font."""
+    return "glyphless" in font_name.lower()
+
+
+def _is_noise_ocr_text(text: str, bbox: tuple[float, float, float, float] | None = None, page_width: float = 0.0) -> bool:
+    """Return True if an OCR line/block is scanner border/gutter noise."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if not any("\u4e00" <= ch <= "\u9fff" or ch.isalnum() for ch in stripped):
+        return len(stripped) <= 6
+    # Single stray ASCII/symbol char near outer margins or center gutter (e.g. 'i', 'l', '1')
+    if bbox is not None and page_width > 0 and len(stripped) <= 2 and all(ord(c) < 128 for c in stripped):
+        cx = (bbox[0] + bbox[2]) * 0.5
+        if cx < page_width * 0.06 or cx > page_width * 0.94 or abs(cx - page_width * 0.5) < page_width * 0.03:
+            return True
+    return False
+
+
 def _format_line_spans(
     spans: list[dict],
     body_size: float,
@@ -936,9 +957,10 @@ def _format_line_spans(
         raw_parts.append(txt)
         flags = int(sp.get("flags", 0))
         font_name = str(sp.get("font", "")).lower()
-        is_bold = bool(flags & 16)
-        is_italic = bool(flags & 2)
-        is_mono = bool(flags & 8) or any(h in font_name for h in _MONO_FONT_HINTS)
+        is_ocr = "glyphless" in font_name
+        is_bold = False if is_ocr else bool(flags & 16)
+        is_italic = False if is_ocr else bool(flags & 2)
+        is_mono = False if is_ocr else (bool(flags & 8) or any(h in font_name for h in _MONO_FONT_HINTS))
 
         stripped = txt.strip()
         if stripped:
@@ -988,9 +1010,23 @@ def _format_line_spans(
 def _sort_blocks_reading_order(
     items: list[tuple[tuple[float, float, float, float], str]],
     page_width: float,
+    page_height: float = 0.0,
 ) -> list[tuple[tuple[float, float, float, float], str]]:
-    """Order extracted blocks/tables, handling 2-column layouts when detected."""
-    if len(items) < 4 or page_width <= 0:
+    """Order extracted blocks/tables, handling 2-page spreads and 2-column layouts."""
+    if not items or page_width <= 0:
+        return sorted(items, key=lambda it: (it[0][1], it[0][0]))
+
+    # Landscape 2-page book spread: read entire left page first, then entire right page.
+    if page_height > 0 and page_width > page_height * 1.1:
+        x_mid = page_width * 0.5
+        left = [it for it in items if (it[0][0] + it[0][2]) * 0.5 < x_mid]
+        right = [it for it in items if (it[0][0] + it[0][2]) * 0.5 >= x_mid]
+        if left and right:
+            left_sorted = sorted(left, key=lambda it: (it[0][1], it[0][0]))
+            right_sorted = sorted(right, key=lambda it: (it[0][1], it[0][0]))
+            return left_sorted + right_sorted
+
+    if len(items) < 4:
         return sorted(items, key=lambda it: (it[0][1], it[0][0]))
 
     best_split: float | None = None
@@ -1313,6 +1349,21 @@ def list_tess_languages(tessdata_dir: str | None) -> list[str]:
     return sorted(f.stem for f in p.glob("*.traineddata") if f.stem != "osd")
 
 
+def _preprocess_ocr_pixmap(pix: fitz.Pixmap) -> fitz.Pixmap:
+    """Ensure RGB colorspace (required by PyMuPDF pdfocr_tobytes) and mildly enhance contrast."""
+    rgb = fitz.Pixmap(fitz.csRGB, pix) if pix.colorspace != fitz.csRGB or pix.alpha else fitz.Pixmap(pix)
+    rgb.gamma_with(1.15)
+    return rgb
+
+
+def _crop_pixmap(pix: fitz.Pixmap, x0: int, y0: int, x1: int, y1: int) -> fitz.Pixmap:
+    """Crop a Pixmap to integer pixel bounds [x0, x1) x [y0, y1) and reset origin to (0, 0)."""
+    sub = fitz.Pixmap(pix.colorspace, fitz.IRect(x0, y0, x1, y1), pix.alpha)
+    sub.copy(pix, fitz.IRect(x0, y0, x1, y1))
+    sub.set_origin(0, 0)
+    return sub
+
+
 class OcrWorker(QThread):
     """Background worker that runs PyMuPDF Tesseract OCR on rendered page PNGs."""
 
@@ -1332,6 +1383,23 @@ class OcrWorker(QThread):
         self.language = language
         self.tessdata = tessdata
 
+    def _ocr_single_region(
+        self,
+        pix: fitz.Pixmap,
+        dest_page: fitz.Page,
+        dest_rect: fitz.Rect,
+    ) -> None:
+        raw_pdf = pix.pdfocr_tobytes(
+            compress=True,
+            language=self.language,
+            tessdata=self.tessdata,
+        )
+        ocr_doc = fitz.open("pdf", raw_pdf)
+        try:
+            dest_page.show_pdf_page(dest_rect, ocr_doc, 0)
+        finally:
+            ocr_doc.close()
+
     def run(self) -> None:
         total = len(self.tasks)
         done = 0
@@ -1340,23 +1408,130 @@ class OcrWorker(QThread):
                 if self.isInterruptionRequested():
                     break
                 self.progress.emit(done, total, f"正在辨識第 {page_idx + 1} 頁...")
-                pix = fitz.Pixmap(png_bytes)
-                raw_pdf = pix.pdfocr_tobytes(
-                    compress=True,
-                    language=self.language,
-                    tessdata=self.tessdata,
-                )
-                ocr_doc = fitz.open("pdf", raw_pdf)
+                pix = _preprocess_ocr_pixmap(fitz.Pixmap(png_bytes))
                 norm_doc = fitz.open()
                 new_page = norm_doc.new_page(width=target_w, height=target_h)
-                new_page.show_pdf_page(new_page.rect, ocr_doc, 0)
+
+                # Split landscape 2-page book spreads so Tesseract OCRs each page cleanly.
+                if target_w > target_h * 1.1 and pix.width >= 4:
+                    mid_px = pix.width // 2
+                    left_pix = _crop_pixmap(pix, 0, 0, mid_px, pix.height)
+                    right_pix = _crop_pixmap(pix, mid_px, 0, pix.width, pix.height)
+                    self._ocr_single_region(
+                        left_pix, new_page, fitz.Rect(0.0, 0.0, target_w * 0.5, target_h)
+                    )
+                    self._ocr_single_region(
+                        right_pix, new_page, fitz.Rect(target_w * 0.5, 0.0, target_w, target_h)
+                    )
+                else:
+                    self._ocr_single_region(pix, new_page, new_page.rect)
+
                 norm_bytes = norm_doc.tobytes(garbage=3, deflate=True)
-                ocr_doc.close()
                 norm_doc.close()
                 self.page_done.emit(page_idx, norm_bytes)
                 done += 1
                 self.progress.emit(done, total, f"已完成第 {page_idx + 1} 頁")
             self.finished_ok.emit(done)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+_VISION_MD_PROMPT = (
+    "請將圖片中的書籍／文件頁面精確轉寫為繁體中文 Markdown。\n"
+    "規則：\n"
+    "1. 僅輸出正文與標題的 Markdown，不要加上 ```markdown 圍欄或任何多餘解說。\n"
+    "2. 忽略頁眉、頁碼與頁邊掃描陰影雜訊。\n"
+    "3. 依原本層級使用 `#`、`##`、`###` 標題，合理合併同一段落的換行。\n"
+    "4. 保留註腳編號（如 `^80` 或 `[80]`）與正確的繁體標點符號。"
+)
+
+
+def _ollama_base_url() -> str:
+    """Return the local Ollama base URL from OLLAMA_HOST or default localhost."""
+    host = os.environ.get("OLLAMA_HOST", "").strip().rstrip("/")
+    if not host:
+        return "http://127.0.0.1:11434"
+    if not host.startswith(("http://", "https://")):
+        return f"http://{host}"
+    return host
+
+
+def _list_ollama_models(base_url: str | None = None, timeout_sec: int = 3) -> list[str]:
+    """Query local Ollama /api/tags and return installed model names."""
+    url = f"{(base_url or _ollama_base_url()).rstrip('/')}/api/tags"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return [str(m.get("name", "")).strip() for m in data.get("models", []) if m.get("name")]
+    except Exception:
+        return []
+
+
+def _call_vision_markdown(
+    img_bytes: bytes,
+    model: str,
+    base_url: str | None = None,
+    timeout_sec: int = 300,
+) -> str:
+    """Send a page image to local Ollama /api/chat and return Markdown."""
+    b64_img = base64.b64encode(img_bytes).decode("ascii")
+    url = f"{(base_url or _ollama_base_url()).rstrip('/')}/api/chat"
+    payload = {
+        "model": model,
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.1},
+        "messages": [
+            {"role": "user", "content": _VISION_MD_PROMPT, "images": [b64_img]}
+        ],
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    msg = data.get("message")
+    if isinstance(msg, dict):
+        return str(msg.get("content", "")).strip()
+    return ""
+
+
+class AiVisionExportWorker(QThread):
+    """Background worker that transcribes PDF pages to Markdown using local Ollama Vision."""
+
+    progress = Signal(int, int, str)
+    finished_md = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        page_images: list[tuple[int, str, bytes]],
+        model: str,
+        base_url: str,
+    ):
+        super().__init__()
+        self.page_images = page_images  # (page_idx, label, png_bytes)
+        self.model = model
+        self.base_url = base_url
+
+    def run(self) -> None:
+        total = len(self.page_images)
+        chunks: list[str] = []
+        try:
+            for i, (_pno, label, png_bytes) in enumerate(self.page_images):
+                if self.isInterruptionRequested():
+                    return
+                self.progress.emit(i, total, f"Ollama 正在辨識 {label}（{i + 1}/{total}）...")
+                md = _call_vision_markdown(png_bytes, self.model, self.base_url)
+                if md:
+                    chunks.append(md)
+            self.progress.emit(total, total, "Ollama 辨識完成")
+            result = "\n\n---\n\n".join(chunks) + ("\n" if chunks else "")
+            self.finished_md.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -5525,8 +5700,9 @@ class PDFriendWindow(QMainWindow):
         except Exception:
             quote_bars = []
 
+        page_width = float(page.rect.width) if page.rect else 0.0
         for b_rect, b_lines in text_blocks:
-            parsed_lines: list[tuple[str, str, float, tuple[float, float, float, float]]] = []
+            parsed_lines: list[tuple[str, str, float, tuple[float, float, float, float], bool]] = []
             for line in b_lines:
                 spans = line.get("spans", [])
                 raw_plain, styled_text, avg_size, _is_bold = _format_line_spans(
@@ -5534,30 +5710,37 @@ class PDFriendWindow(QMainWindow):
                 )
                 if not raw_plain:
                     continue
+                line_is_ocr = bool(spans) and all(
+                    _is_ocr_font(str(sp.get("font", ""))) for sp in spans if sp.get("text", "").strip()
+                )
                 lb = line.get("bbox")
                 curr_bbox = (
                     (float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3]))
                     if lb
                     else (b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1)
                 )
-                parsed_lines.append((raw_plain, styled_text, avg_size, curr_bbox))
+                if line_is_ocr and _is_noise_ocr_text(raw_plain, curr_bbox, page_width):
+                    continue
+                parsed_lines.append((raw_plain, styled_text, avg_size, curr_bbox, line_is_ocr))
 
             if not parsed_lines:
                 continue
 
             all_body_lines = all(
                 not (
-                    avg_sz >= body_size * 1.55
-                    or avg_sz >= body_size * 1.30
-                    or (avg_sz >= body_size * 1.14 and len(rp) <= 80)
+                    (not locr and (
+                        avg_sz >= body_size * 1.55
+                        or avg_sz >= body_size * 1.30
+                        or (avg_sz >= body_size * 1.14 and len(rp) <= 80)
+                    ))
                     or bullet_re.match(rp)
                     or ordered_re.match(rp)
                 )
-                for rp, _st, avg_sz, _cb in parsed_lines
+                for rp, _st, avg_sz, _cb, locr in parsed_lines
             )
             block_is_sustained_quote = all_body_lines and _is_sustained_quote_block(
-                [cb for _rp, _st, _sz, cb in parsed_lines],
-                [rp for rp, _st, _sz, _cb in parsed_lines],
+                [cb for _rp, _st, _sz, cb, _locr in parsed_lines],
+                [rp for rp, _st, _sz, _cb, _locr in parsed_lines],
                 left_margin,
                 content_width,
                 body_size,
@@ -5606,16 +5789,16 @@ class PDFriendWindow(QMainWindow):
                 else:
                     block_chunks.append((pending_sep, f"{prefix}{text}"))
 
-            for raw_plain, styled_text, avg_size, curr_bbox in parsed_lines:
+            for raw_plain, styled_text, avg_size, curr_bbox, line_is_ocr in parsed_lines:
                 line_is_quote = block_is_sustained_quote or _has_left_quote_bar(
                     curr_bbox, quote_bars, body_size
                 )
 
-                if avg_size >= body_size * 1.55:
+                if not line_is_ocr and avg_size >= body_size * 1.55:
                     append_heading("# ", raw_plain)
-                elif avg_size >= body_size * 1.30:
+                elif not line_is_ocr and avg_size >= body_size * 1.30:
                     append_heading("## ", raw_plain)
-                elif avg_size >= body_size * 1.14 and len(raw_plain) <= 80:
+                elif not line_is_ocr and avg_size >= body_size * 1.14 and len(raw_plain) <= 80:
                     append_heading("### ", raw_plain)
                 elif bullet_re.match(raw_plain):
                     flush_para("\n")
@@ -5657,7 +5840,7 @@ class PDFriendWindow(QMainWindow):
                             flush_para("\n\n")
                             para_is_quote = line_is_quote
                             para_words.append(styled_text)
-                        elif kind == "hard":
+                        elif kind == "hard" and not line_is_ocr:
                             flush_soft_line()
                             para_is_quote = line_is_quote
                             para_words.append(styled_text)
@@ -5680,7 +5863,7 @@ class PDFriendWindow(QMainWindow):
                 )
 
         page_width = float(page.rect.width) if page.rect else 0.0
-        return _sort_blocks_reading_order(items, page_width)
+        return _sort_blocks_reading_order(items, page_width, page_height)
 
     def _page_to_markdown(self, page: fitz.Page, body_size: float) -> str:
         items = self._page_to_markdown_items(page, body_size)
@@ -5689,6 +5872,71 @@ class PDFriendWindow(QMainWindow):
     def _export_markdown(self) -> None:
         if not self.page_states or self.pdf_path is None:
             return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("匯出 Markdown")
+        dlg.setMinimumWidth(440)
+        layout = QVBoxLayout(dlg)
+
+        radio_local = QRadioButton("快速本機匯出（PyMuPDF / Tesseract OCR 文字層）")
+        radio_ai = QRadioButton("本機 Ollama Vision 高精度辨識")
+        last_mode = str(self._settings.value("md_export_mode", "local"))
+        if last_mode == "ai":
+            radio_ai.setChecked(True)
+        else:
+            radio_local.setChecked(True)
+        layout.addWidget(radio_local)
+        layout.addWidget(radio_ai)
+
+        base_url = _ollama_base_url()
+        ollama_models = _list_ollama_models(base_url)
+        ai_box = QWidget(dlg)
+        ai_form = QVBoxLayout(ai_box)
+        ai_form.setContentsMargins(20, 4, 0, 4)
+        combo_model = QComboBox(ai_box)
+        combo_model.setEditable(True)
+        if ollama_models:
+            combo_model.addItems(ollama_models)
+        saved_model = str(self._settings.value("md_ollama_model", "")).strip()
+        if saved_model and saved_model in ollama_models:
+            combo_model.setCurrentText(saved_model)
+        elif "gemma4:latest" in ollama_models:
+            combo_model.setCurrentText("gemma4:latest")
+        elif ollama_models:
+            combo_model.setCurrentIndex(0)
+        else:
+            combo_model.setCurrentText(saved_model or "gemma4:latest")
+
+        chk_split = QCheckBox("自動將橫向雙頁展開切分為左右兩頁辨識")
+        chk_split.setChecked(bool(self._settings.value("md_ai_split_spreads", True, type=bool)))
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Ollama 模型："))
+        row.addWidget(combo_model, 1)
+        ai_form.addLayout(row)
+        lbl_status = QLabel(
+            f"已偵測本機 Ollama（{base_url}，{len(ollama_models)} 個模型）"
+            if ollama_models
+            else f"未偵測到執行中的 Ollama（{base_url}）"
+        )
+        lbl_status.setWordWrap(True)
+        ai_form.addWidget(lbl_status)
+        ai_form.addWidget(chk_split)
+        layout.addWidget(ai_box)
+        ai_box.setEnabled(radio_ai.isChecked())
+        radio_ai.toggled.connect(ai_box.setEnabled)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        layout.addWidget(btns)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        use_ai = radio_ai.isChecked()
+        self._settings.setValue("md_export_mode", "ai" if use_ai else "local")
+
         default_out = self.pdf_path.with_suffix(".md")
         out_path_str, _ = QFileDialog.getSaveFileName(
             self,
@@ -5702,6 +5950,14 @@ class PDFriendWindow(QMainWindow):
         out_path = Path(out_path_str)
         if out_path.suffix.lower() != ".md":
             out_path = out_path.with_suffix(".md")
+
+        if use_ai:
+            model = combo_model.currentText().strip() or "gemma4:latest"
+            split_spreads = chk_split.isChecked()
+            self._settings.setValue("md_ollama_model", model)
+            self._settings.setValue("md_ai_split_spreads", split_spreads)
+            self._start_ai_vision_export(out_path, model, base_url, split_spreads)
+            return
 
         try:
             canceled = False
@@ -5755,6 +6011,63 @@ class PDFriendWindow(QMainWindow):
                 QMessageBox.information(self, "匯出成功", f"已將文件匯出為 Markdown：\n{out_path}")
         except Exception as exc:
             QMessageBox.critical(self, "匯出失敗", f"匯出 Markdown 發生錯誤：\n{exc}")
+
+    def _start_ai_vision_export(
+        self,
+        out_path: Path,
+        model: str,
+        base_url: str,
+        split_spreads: bool,
+    ) -> None:
+        render_scale = 150.0 / 72.0
+        page_images: list[tuple[int, str, bytes]] = []
+        for idx, st in enumerate(self.page_states):
+            qimg = self._render_state_qimage(st, render_scale)
+            if split_spreads and qimg.width() > qimg.height() * 1.1:
+                mid = qimg.width() // 2
+                for side_name, x0, w in (("左頁", 0, mid), ("右頁", mid, qimg.width() - mid)):
+                    part = qimg.copy(x0, 0, w, qimg.height())
+                    buf = QBuffer()
+                    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                    part.save(buf, "JPG", 85)
+                    page_images.append((idx, f"第 {idx + 1} 頁（{side_name}）", bytes(buf.data())))
+            else:
+                buf = QBuffer()
+                buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                qimg.save(buf, "JPG", 85)
+                page_images.append((idx, f"第 {idx + 1} 頁", bytes(buf.data())))
+
+        progress_dlg = QProgressDialog("正在連線至本機 Ollama...", "取消", 0, len(page_images), self)
+        progress_dlg.setWindowTitle("Ollama Vision 匯出 Markdown")
+        progress_dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        progress_dlg.setMinimumDuration(0)
+        progress_dlg.setValue(0)
+        self._ai_progress_dlg = progress_dlg
+
+        worker = AiVisionExportWorker(page_images, model, base_url)
+        self._ai_worker = worker
+        progress_dlg.canceled.connect(worker.requestInterruption)
+        worker.progress.connect(
+            lambda cur, tot, msg: (
+                progress_dlg.setMaximum(max(1, tot)),
+                progress_dlg.setValue(cur),
+                progress_dlg.setLabelText(msg),
+            )
+        )
+
+        def on_done(md_text: str) -> None:
+            progress_dlg.close()
+            out_path.write_text(md_text, encoding="utf-8")
+            self.statusBar().showMessage(f"已透過 AI Vision 匯出 Markdown：{out_path}", 8000)
+            QMessageBox.information(self, "匯出成功", f"已將文件匯出為 Markdown：\n{out_path}")
+
+        def on_fail(err: str) -> None:
+            progress_dlg.close()
+            QMessageBox.critical(self, "AI Vision 匯出失敗", f"發生錯誤：\n{err}")
+
+        worker.finished_md.connect(on_done)
+        worker.failed.connect(on_fail)
+        worker.start()
 
 
 def main() -> int:
