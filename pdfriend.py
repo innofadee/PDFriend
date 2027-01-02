@@ -1441,9 +1441,32 @@ _VISION_MD_PROMPT = (
     "規則：\n"
     "1. 僅輸出正文與標題的 Markdown，不要加上 ```markdown 圍欄或任何多餘解說。\n"
     "2. 忽略頁眉、頁碼與頁邊掃描陰影雜訊。\n"
-    "3. 依原本層級使用 `#`、`##`、`###` 標題，合理合併同一段落的換行。\n"
-    "4. 保留註腳編號（如 `^80` 或 `[80]`）與正確的繁體標點符號。"
+    "3. 依原本層級使用 `#`、`##`、`###` 標題（主標題用 `##`，帶編號小節如 `1.`、`2.` 用 `###` 並務必保留原編號），合理合併同一段落的換行。\n"
+    "4. 保留註腳編號（如 `^80` 或 `[80]`），中文語境下統一使用全形括號 `（）` 與繁體標點符號。"
 )
+
+
+_VISION_PAGE_END_PUNCT = tuple("。！？：；」』”）.!?:;\"')")
+
+
+def _join_vision_markdown_chunks(chunks: list[str]) -> str:
+    """Join per-page Vision Markdown chunks, merging split sentences across page breaks."""
+    cleaned = [c.strip() for c in chunks if c and c.strip()]
+    if not cleaned:
+        return ""
+    out = [cleaned[0]]
+    for nxt in cleaned[1:]:
+        prev = out[-1]
+        first_line = nxt.lstrip().splitlines()[0] if nxt.strip() else ""
+        nxt_is_block = first_line.startswith(("#", "- ", "* ", "> ")) or bool(
+            re.match(r"^\d+[.)]\s+", first_line)
+        )
+        if prev and not prev.endswith(_VISION_PAGE_END_PUNCT) and not nxt_is_block:
+            sep = " " if (ord(prev[-1]) < 128 and ord(nxt[0]) < 128) else ""
+            out[-1] = f"{prev}{sep}{nxt}"
+        else:
+            out.append(f"\n\n---\n\n{nxt}")
+    return "".join(out) + "\n"
 
 
 def _ollama_base_url() -> str:
@@ -1471,7 +1494,7 @@ def _call_vision_markdown(
     img_bytes: bytes,
     model: str,
     base_url: str | None = None,
-    timeout_sec: int = 300,
+    timeout_sec: int = 600,
 ) -> str:
     """Send a page image to local Ollama /api/chat and return Markdown."""
     b64_img = base64.b64encode(img_bytes).decode("ascii")
@@ -1512,11 +1535,13 @@ class AiVisionExportWorker(QThread):
         page_images: list[tuple[int, str, bytes]],
         model: str,
         base_url: str,
+        out_path: Path | None = None,
     ):
         super().__init__()
         self.page_images = page_images  # (page_idx, label, png_bytes)
         self.model = model
         self.base_url = base_url
+        self.out_path = out_path
 
     def run(self) -> None:
         total = len(self.page_images)
@@ -1529,8 +1554,12 @@ class AiVisionExportWorker(QThread):
                 md = _call_vision_markdown(png_bytes, self.model, self.base_url)
                 if md:
                     chunks.append(md)
+                    if self.out_path is not None:
+                        self.out_path.write_text(
+                            _join_vision_markdown_chunks(chunks), encoding="utf-8"
+                        )
             self.progress.emit(total, total, "Ollama 辨識完成")
-            result = "\n\n---\n\n".join(chunks) + ("\n" if chunks else "")
+            result = _join_vision_markdown_chunks(chunks)
             self.finished_md.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -6044,7 +6073,7 @@ class PDFriendWindow(QMainWindow):
         progress_dlg.setValue(0)
         self._ai_progress_dlg = progress_dlg
 
-        worker = AiVisionExportWorker(page_images, model, base_url)
+        worker = AiVisionExportWorker(page_images, model, base_url, out_path=out_path)
         self._ai_worker = worker
         progress_dlg.canceled.connect(worker.requestInterruption)
         worker.progress.connect(
