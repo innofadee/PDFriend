@@ -92,7 +92,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 GITHUB_REPO = "innofadee/PDFriend"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1514,7 +1514,8 @@ _VISION_MD_PROMPT = (
     "3. 嚴禁將一般正文段落或跨頁延續的第一段加上 `#`／`##`／`###` 標題符號；若本頁沒有任何內文標題，請直接輸出純正文段落。\n"
     "4. 僅對真正的內文標題使用固定層級：篇名／主標題用 `## `，帶編號小節（如 `1. 引言`、`2. ...`）一律用 `### ` 並務必保留原本編號，子小節用 `#### `。\n"
     "5. 合理合併同一段落內的視覺換行，保留原本分段；頁首接續上一頁未完句子的文字，直接照原字輸出為一般段落。\n"
-    "6. 保留註腳編號並統一以 `[80]` 格式標示，中文語境下統一使用全形括號 `（）` 與繁體標點符號。"
+    "6. 保留註腳編號並統一以 `[80]` 格式標示，中文語境下統一使用全形括號 `（）` 與繁體標點符號。\n"
+    "7. 經文出處與章節數字務必逐字精確辨識：中文書卷章數（如「一、二、三、十、廿、卅、四十」）與緊接的阿拉伯數字節數不可混寫，亦須仔細區分相近筆畫的漢字與全半形標點（如「；」與「：」）。"
 )
 
 
@@ -1924,18 +1925,48 @@ def _parse_page_range_spec(spec: str, total_pages: int) -> list[int]:
     return sorted(indices)
 
 
+_MIXED_BIBLE_REF_RE = re.compile(
+    r"[（(]([\u4e00-\u9fff]{1,3}[一二三四五六七八九十廿卅百]+\s*\d+(?:[-~–—、,，]\s*\d+)*)[）)]"
+)
+_PURE_ZH_BIBLE_REF_RE = re.compile(
+    r"[（(]([創出利民申書士得撒王代拉尼斯伯詩箴傳歌賽耶哀結但何珥摩俄拿彌鴻哈番該亞瑪太可路約徒羅林加弗腓西帖提多門來雅彼猶啟][一二三四五六七八九十廿卅百]{2,})[）)]"
+)
+
+
+def _find_suspicious_bible_refs(md_text: str) -> list[str]:
+    """Flag pure-Chinese-numeral Bible citations when the document uses mixed chapter+Arabic-verse style."""
+    if not md_text or not _MIXED_BIBLE_REF_RE.search(md_text):
+        return []
+    seen: set[str] = set()
+    hits: list[str] = []
+    for m in _PURE_ZH_BIBLE_REF_RE.finditer(md_text):
+        ref = m.group(1)
+        if ref not in seen:
+            seen.add(ref)
+            hits.append(f"（{ref}）")
+    return hits
+
+
 def _describe_ollama_model(model_name: str) -> str:
     """Return a concise Traditional Chinese usage hint for common local Vision models."""
     low = model_name.strip().lower()
+    if "qwen3-vl:8b-instruct" in low or "qwen3vl:8b-instruct" in low:
+        return "建議首選：繁中書籍、版面符號、上標註腳與標點最細膩；若含經文數字，建議配合匯出後提示複核。"
+    if "qwen3-vl:4b-instruct" in low or "qwen3vl:4b-instruct" in low:
+        return "輕量快速版：比 8b 快約 25%，偶有極少數錯字或簡體字，適合快速轉寫。"
+    if "qwen3-vl" in low and "instruct" not in low:
+        return "警告：預設 qwen3-vl 為 thinking 模型，會耗盡輸出額度而回傳空白，請改用 -instruct 版本（如 qwen3-vl:8b-instruct）。"
     if "qwen2.5vl:7b" in low or "qwen2.5-vl:7b" in low:
-        return "建議首選：繁中書籍 OCR 準確率極高（近 100%），速度較慢（約 4 分鐘／半頁）。"
+        return "穩定備選：繁中書籍與經文數字準確率高。"
     if "qwen2.5vl:3b" in low or "qwen2.5-vl:3b" in low:
-        return "輕量快速：推論約快 1.5–2 倍，適合大量頁面或草稿，偶有少許錯字。"
+        return "輕量版：速度較快，但長篇繁中書籍偶爾會漏段或誤判清單，不建議用於精確轉寫。"
+    if "glm-ocr" in low or "deepseek-ocr" in low:
+        return "極速 OCR 草稿模型：速度約快 2.5 倍，但繁體中文易錯字或混入簡體字，不建議用於精確轉寫。"
     if "gemma4" in low:
         return "通用多模態模型：較適合一般問答，繁中書籍 OCR 容易改字，不建議用於精確轉寫。"
     if "minicpm" in low:
-        return "輕量邊緣模型：省資源且 OCR 不錯，但長篇繁中排版穩定度略遜於 Qwen2.5-VL。"
-    return "提示：繁體中文書籍／文件建議優先使用 qwen2.5vl:7b（準確）或 qwen2.5vl:3b（較快）。"
+        return "輕量邊緣模型：省資源且 OCR 不錯，但長篇繁中排版穩定度略遜於 Qwen3-VL。"
+    return "提示：繁體中文書籍／文件建議優先使用 qwen3-vl:8b-instruct（必須選 -instruct 版本）。"
 
 
 def _ollama_base_url() -> str:
@@ -1959,9 +1990,9 @@ def _list_ollama_models(base_url: str | None = None, timeout_sec: int = 3) -> li
         return []
 
 
-def _preprocess_vision_qimage(qimg: QImage, pad_px: int = 12, white_thresh: int = 235) -> QImage:
-    """Convert a page QImage to grayscale and trim empty white margins or solid dark borders."""
-    if qimg.isNull() or qimg.width() <= 4 or qimg.height() <= 4:
+def _preprocess_vision_qimage(qimg: QImage, pad_px: int = 12, dark_thresh: int = 200) -> QImage:
+    """Convert a page QImage to grayscale and trim empty margins or scanner borders (two-pass inner band)."""
+    if qimg.isNull() or qimg.width() <= 8 or qimg.height() <= 8:
         return qimg
     gray = qimg.convertToFormat(QImage.Format.Format_Grayscale8)
     w, h = gray.width(), gray.height()
@@ -1969,38 +2000,40 @@ def _preprocess_vision_qimage(qimg: QImage, pad_px: int = 12, white_thresh: int 
     raw = gray.constBits()
     buf = bytes(raw) if not isinstance(raw, (bytes, bytearray, memoryview)) else raw
 
-    def row_has_ink(y: int) -> bool:
-        off = y * bpl
-        row = buf[off : off + w]
-        ink = 0
-        for v in row:
-            if v < white_thresh:
-                ink += 1
-        if ink == 0 or ink > w * 0.90:
-            return False
-        return ink >= max(6, int(w * 0.01))
+    # Pass 1: crop top/bottom using the central 60% horizontal band to ignore left/right scanner shadows.
+    ix0, ix1 = int(w * 0.20), int(w * 0.80)
+    iw = max(1, ix1 - ix0)
 
-    def col_has_ink(x: int) -> bool:
-        ink = 0
-        for y in range(0, h, 2):
-            if buf[y * bpl + x] < white_thresh:
-                ink += 1
-        rows = (h + 1) // 2
-        if ink == 0 or ink > rows * 0.90:
-            return False
-        return ink >= max(6, int(rows * 0.01))
+    def row_has_text(y: int) -> bool:
+        off = y * bpl
+        dark = 0
+        for x in range(ix0, ix1):
+            if buf[off + x] < dark_thresh:
+                dark += 1
+        return dark >= max(4, int(iw * 0.008)) and dark <= iw * 0.65
 
     top = 0
-    while top < h - 1 and not row_has_ink(top):
+    while top < h - 1 and not row_has_text(top):
         top += 1
     bottom = h - 1
-    while bottom > top and not row_has_ink(bottom):
+    while bottom > top and not row_has_text(bottom):
         bottom -= 1
+
+    # Pass 2: crop left/right using the inner vertical band [top..bottom] to ignore top/bottom scanner shadows.
+    rows = max(1, (bottom - top + 1 + 1) // 2)
+
+    def col_has_text(x: int) -> bool:
+        dark = 0
+        for y in range(top, bottom + 1, 2):
+            if buf[y * bpl + x] < dark_thresh:
+                dark += 1
+        return dark >= max(4, int(rows * 0.008)) and dark <= rows * 0.65
+
     left = 0
-    while left < w - 1 and not col_has_ink(left):
+    while left < w - 1 and not col_has_text(left):
         left += 1
     right = w - 1
-    while right > left and not col_has_ink(right):
+    while right > left and not col_has_text(right):
         right -= 1
 
     if right <= left or bottom <= top:
@@ -2068,10 +2101,10 @@ def _call_vision_markdown(
         "stream": True,
         "think": False,
         "keep_alive": "15m",
-        "options": {"temperature": 0.1, "num_ctx": 4096},
+        "options": {"temperature": 0.0, "num_ctx": 4096},
         "messages": [
             {"role": "system", "content": _VISION_MD_PROMPT},
-            {"role": "user", "content": "請開始轉寫。", "images": [b64_img]},
+            {"role": "user", "content": "請從圖片正文的第一行開始完整轉寫（包括任何小節標題上方的延續段落），不要遺漏任何文字。", "images": [b64_img]},
         ],
     }
     req = urllib.request.Request(
@@ -6541,14 +6574,14 @@ class PDFriendWindow(QMainWindow):
         saved_model = str(self._settings.value("md_ollama_model", "")).strip()
         if saved_model and saved_model in ollama_models:
             combo_model.setCurrentText(saved_model)
-        elif "qwen2.5vl:7b" in ollama_models:
-            combo_model.setCurrentText("qwen2.5vl:7b")
-        elif "qwen2.5vl:3b" in ollama_models:
-            combo_model.setCurrentText("qwen2.5vl:3b")
+        elif "qwen3-vl:8b-instruct" in ollama_models:
+            combo_model.setCurrentText("qwen3-vl:8b-instruct")
+        elif "qwen3-vl:4b-instruct" in ollama_models:
+            combo_model.setCurrentText("qwen3-vl:4b-instruct")
         elif ollama_models:
             combo_model.setCurrentIndex(0)
         else:
-            combo_model.setCurrentText(saved_model or "qwen2.5vl:7b")
+            combo_model.setCurrentText(saved_model or "qwen3-vl:8b-instruct")
 
         chk_split = QCheckBox("自動將橫向雙頁展開切分為左右兩頁辨識")
         chk_split.setChecked(bool(self._settings.value("md_ai_split_spreads", True, type=bool)))
@@ -6634,7 +6667,7 @@ class PDFriendWindow(QMainWindow):
             out_path = out_path.with_suffix(".md")
 
         if use_ai:
-            model = combo_model.currentText().strip() or "qwen2.5vl:7b"
+            model = combo_model.currentText().strip() or "qwen3-vl:8b-instruct"
             split_spreads = chk_split.isChecked()
             self._settings.setValue("md_ollama_model", model)
             self._settings.setValue("md_ai_split_spreads", split_spreads)
@@ -6772,8 +6805,14 @@ class PDFriendWindow(QMainWindow):
         def on_done(md_text: str) -> None:
             progress_dlg.close()
             out_path.write_text(md_text, encoding="utf-8")
+            suspect_refs = _find_suspicious_bible_refs(md_text)
+            msg = f"已將文件匯出為 Markdown：\n{out_path}"
+            if suspect_refs:
+                preview = "、".join(suspect_refs[:10])
+                more = f" 等 {len(suspect_refs)} 處" if len(suspect_refs) > 10 else ""
+                msg += f"\n\n建議人工複核以下經文出處（可能混寫中文章數與阿拉伯節數）：\n{preview}{more}"
             self.statusBar().showMessage(f"已透過 AI Vision 匯出 Markdown：{out_path}", 8000)
-            QMessageBox.information(self, "匯出成功", f"已將文件匯出為 Markdown：\n{out_path}")
+            QMessageBox.information(self, "匯出成功", msg)
 
         def on_fail(err: str) -> None:
             progress_dlg.close()
