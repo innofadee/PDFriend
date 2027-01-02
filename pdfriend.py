@@ -1469,6 +1469,20 @@ def _join_vision_markdown_chunks(chunks: list[str]) -> str:
     return "".join(out) + "\n"
 
 
+def _describe_ollama_model(model_name: str) -> str:
+    """Return a concise Traditional Chinese usage hint for common local Vision models."""
+    low = model_name.strip().lower()
+    if "qwen2.5vl:7b" in low or "qwen2.5-vl:7b" in low:
+        return "建議首選：繁中書籍 OCR 準確率極高（近 100%），速度較慢（約 4 分鐘／半頁）。"
+    if "qwen2.5vl:3b" in low or "qwen2.5-vl:3b" in low:
+        return "輕量快速：推論約快 1.5–2 倍，適合大量頁面或草稿，偶有少許錯字。"
+    if "gemma4" in low:
+        return "通用多模態模型：較適合一般問答，繁中書籍 OCR 容易改字，不建議用於精確轉寫。"
+    if "minicpm" in low:
+        return "輕量邊緣模型：省資源且 OCR 不錯，但長篇繁中排版穩定度略遜於 Qwen2.5-VL。"
+    return "提示：繁體中文書籍／文件建議優先使用 qwen2.5vl:7b（準確）或 qwen2.5vl:3b（較快）。"
+
+
 def _ollama_base_url() -> str:
     """Return the local Ollama base URL from OLLAMA_HOST or default localhost."""
     host = os.environ.get("OLLAMA_HOST", "").strip().rstrip("/")
@@ -5929,12 +5943,14 @@ class PDFriendWindow(QMainWindow):
         saved_model = str(self._settings.value("md_ollama_model", "")).strip()
         if saved_model and saved_model in ollama_models:
             combo_model.setCurrentText(saved_model)
-        elif "gemma4:latest" in ollama_models:
-            combo_model.setCurrentText("gemma4:latest")
+        elif "qwen2.5vl:7b" in ollama_models:
+            combo_model.setCurrentText("qwen2.5vl:7b")
+        elif "qwen2.5vl:3b" in ollama_models:
+            combo_model.setCurrentText("qwen2.5vl:3b")
         elif ollama_models:
             combo_model.setCurrentIndex(0)
         else:
-            combo_model.setCurrentText(saved_model or "gemma4:latest")
+            combo_model.setCurrentText(saved_model or "qwen2.5vl:7b")
 
         chk_split = QCheckBox("自動將橫向雙頁展開切分為左右兩頁辨識")
         chk_split.setChecked(bool(self._settings.value("md_ai_split_spreads", True, type=bool)))
@@ -5943,6 +5959,13 @@ class PDFriendWindow(QMainWindow):
         row.addWidget(QLabel("Ollama 模型："))
         row.addWidget(combo_model, 1)
         ai_form.addLayout(row)
+        lbl_model_advice = QLabel(_describe_ollama_model(combo_model.currentText()))
+        lbl_model_advice.setWordWrap(True)
+        lbl_model_advice.setStyleSheet("color: #666; font-size: 12px;")
+        combo_model.currentTextChanged.connect(
+            lambda txt: lbl_model_advice.setText(_describe_ollama_model(txt))
+        )
+        ai_form.addWidget(lbl_model_advice)
         lbl_status = QLabel(
             f"已偵測本機 Ollama（{base_url}，{len(ollama_models)} 個模型）"
             if ollama_models
